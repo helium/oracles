@@ -534,7 +534,7 @@ async fn a_ticket_mid_window_splits_the_burn_at_the_boundary(pool: PgPool) -> an
 /// bytes on each side separately.
 #[sqlx::test]
 async fn each_side_of_the_boundary_carries_its_own_bytes(pool: PgPool) -> anyhow::Result<()> {
-    use mobile_packet_verifier::{burner::Burner, iceberg::burned_session};
+    use mobile_packet_verifier::iceberg::burned_session;
 
     let harness = common::setup_iceberg().await?;
     let burn_writer = common::burn_writers(&harness).await?;
@@ -570,7 +570,7 @@ async fn each_side_of_the_boundary_carries_its_own_bytes(pool: PgPool) -> anyhow
 
     let solana = solana::burn::TestSolanaClientMap::default();
     solana.insert(&payer(), 1_000_000).await;
-    Burner::new(solana, 0, std::time::Duration::default(), burn_writer)
+    common::burner(solana, 0, std::time::Duration::default(), burn_writer)
         .burn(&pool)
         .await?;
 
@@ -599,7 +599,7 @@ async fn each_side_of_the_boundary_carries_its_own_bytes(pool: PgPool) -> anyhow
 /// for the other one.
 #[sqlx::test]
 async fn the_burned_record_carries_the_multiplier(pool: PgPool) -> anyhow::Result<()> {
-    use mobile_packet_verifier::{burner::Burner, iceberg::burned_session};
+    use mobile_packet_verifier::iceberg::burned_session;
 
     let harness = common::setup_iceberg().await?;
     let burn_writer = common::burn_writers(&harness).await?;
@@ -619,7 +619,7 @@ async fn the_burned_record_carries_the_multiplier(pool: PgPool) -> anyhow::Resul
     let solana = solana::burn::TestSolanaClientMap::default();
     solana.insert(&payer(), 1_000_000).await;
 
-    let burner = Burner::new(solana, 0, std::time::Duration::default(), burn_writer);
+    let burner = common::burner(solana, 0, std::time::Duration::default(), burn_writer);
     burner.burn(&pool).await?;
 
     let burned = burned_session::get_all(harness.trino()).await?;
@@ -649,7 +649,7 @@ async fn the_burned_record_carries_the_multiplier(pool: PgPool) -> anyhow::Resul
 /// multiplier were dropped on the way in.
 #[sqlx::test]
 async fn a_frozen_multiplier_survives_the_pending_round_trip(pool: PgPool) -> anyhow::Result<()> {
-    use mobile_packet_verifier::{burner::Burner, iceberg::burned_session, pending_txns};
+    use mobile_packet_verifier::{iceberg::burned_session, pending_txns};
     use solana::Signature;
 
     let harness = common::setup_iceberg().await?;
@@ -687,7 +687,7 @@ async fn a_frozen_multiplier_survives_the_pending_round_trip(pool: PgPool) -> an
     solana.insert(&payer(), 1_000_000).await;
     solana.add_confirmed(signature).await;
 
-    Burner::new(solana, 0, std::time::Duration::default(), burn_writer)
+    common::burner(solana, 0, std::time::Duration::default(), burn_writer)
         .confirm_pending_txns(&pool)
         .await?;
 

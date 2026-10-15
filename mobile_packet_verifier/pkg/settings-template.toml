@@ -29,9 +29,9 @@ routing_keys = ""
 # The first ingest file timestamp from which every session is in the Postgres
 # `sessions` table and every burn is in the burn event log. Set it an hour
 # after the first deploy that logs burns, and again after any rollback past
-# that deploy. Until it is set, burns are not compared against the event log.
-# Startup refuses a floor earlier than rows written without file_ts, which
-# only a binary from before session keys writes. It reads
+# that deploy. Burns are worked out from the event log, so until it is set
+# nothing is burned. Startup refuses a floor earlier than rows written without
+# file_ts, which only a binary from before session keys writes. It reads
 # data_transfer.sessions through [trino] catalog to check.
 # burn_events_floor = "2026-10-20T00:00:00Z"
 

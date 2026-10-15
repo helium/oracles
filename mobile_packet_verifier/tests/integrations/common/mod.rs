@@ -1,7 +1,23 @@
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicI64, Ordering},
+    time::Duration,
+};
 
+use chrono::{DateTime, Utc};
+use file_store_oracles::mobile_session::{
+    DataTransferEvent, DataTransferSessionIngestReport, DataTransferSessionReq,
+};
+use helium_crypto::PublicKeyBinary;
 use helium_iceberg::IcebergTestHarness;
-use mobile_packet_verifier::{burner::BurnWriters, gateway::GatewayResolver, iceberg};
+use helium_proto::services::poc_mobile::{CarrierIdV2, DataTransferRadioAccessTechnology};
+use mobile_packet_verifier::{
+    burner::{BurnWriters, Burner},
+    gateway::GatewayResolver,
+    iceberg::{self, IcebergDataTransferSession},
+    pending_burns::{self, DataTransferSession},
+    sessions,
+};
+use sqlx::PgPool;
 
 pub mod bans;
 pub mod hotspot_inventory;
@@ -31,6 +47,82 @@ pub async fn burn_writers(harness: &IcebergTestHarness) -> anyhow::Result<BurnWr
             .get_table_writer(iceberg::burn_event::TABLE_NAME)
             .await?,
     })
+}
+
+/// A burner that burns every session it can see: its floor is the epoch.
+pub fn burner<S>(
+    solana: S,
+    failed_retry_attempts: usize,
+    failed_check_interval: Duration,
+    writers: BurnWriters,
+) -> Burner<S> {
+    Burner::new(
+        solana,
+        failed_retry_attempts,
+        failed_check_interval,
+        writers,
+    )
+    .with_floor(Some(DateTime::UNIX_EPOCH))
+}
+
+/// A new ingest file timestamp, at the millisecond precision file names carry.
+/// Every call returns a later one than the last, as real files never share one.
+pub fn next_file_ts() -> DateTime<Utc> {
+    static LAST: AtomicI64 = AtomicI64::new(0);
+    let now = Utc::now().timestamp_millis();
+    let ms = LAST
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |last| {
+            Some(now.max(last + 1))
+        })
+        .map(|last| now.max(last + 1))
+        .expect("always updates");
+    DateTime::from_timestamp_millis(ms).expect("valid timestamp")
+}
+
+/// Ingest one file of valid sessions the way the daemon does: the legacy
+/// per-hotspot rows, and one row each in the Postgres copy of
+/// `data_transfer.sessions`. Each entry is `(payer, hotspot, rewardable_bytes)`.
+pub async fn seed_sessions(
+    pool: &PgPool,
+    entries: &[(&PublicKeyBinary, &PublicKeyBinary, u64)],
+) -> anyhow::Result<DateTime<Utc>> {
+    let file_ts = next_file_ts();
+    let mut legacy = vec![];
+    let mut rows = vec![];
+    for (record_index, (payer, hotspot, rewardable_bytes)) in entries.iter().enumerate() {
+        let report = DataTransferSessionIngestReport {
+            received_timestamp: file_ts,
+            report: DataTransferSessionReq {
+                data_transfer_usage: DataTransferEvent {
+                    pub_key: (*hotspot).clone(),
+                    upload_bytes: rewardable_bytes / 2,
+                    download_bytes: rewardable_bytes / 2,
+                    radio_access_technology: DataTransferRadioAccessTechnology::Wlan,
+                    event_id: format!("event-{file_ts}-{record_index}"),
+                    payer: (*payer).clone(),
+                    timestamp: file_ts,
+                    signature: vec![],
+                },
+                rewardable_bytes: *rewardable_bytes,
+                pub_key: (*hotspot).clone(),
+                signature: vec![],
+                carrier_id: CarrierIdV2::Carrier9,
+                sampling: false,
+            },
+        };
+        legacy.push(DataTransferSession::from_req(&report.report, file_ts));
+        rows.push(IcebergDataTransferSession::new(
+            file_ts,
+            record_index as u64,
+            report,
+        ));
+    }
+
+    let mut txn = pool.begin().await?;
+    pending_burns::save_data_transfer_sessions(&mut txn, &legacy).await?;
+    sessions::save(&mut txn, &rows).await?;
+    txn.commit().await?;
+    Ok(file_ts)
 }
 
 /// Build a real [`GatewayResolver`] backed by the harness's Trino, pointed at

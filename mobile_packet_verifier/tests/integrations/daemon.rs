@@ -13,10 +13,8 @@ use helium_proto::services::poc_mobile::{
     CarrierIdV2, DataTransferRadioAccessTechnology, DataTransferSessionIngestReportV1,
 };
 use mobile_packet_verifier::{
-    burner::Burner,
     daemon::{Daemon, IngestReports},
-    iceberg,
-    pending_burns::{self, DataTransferSession},
+    iceberg, pending_burns,
     routing::RoutingKeys,
 };
 use solana::{self, burn::TestSolanaClientMap};
@@ -96,43 +94,11 @@ fn make_ban_report(
     }
 }
 
-fn mk_data_transfer_session(
-    payer_key: &PublicKeyBinary,
-    pubkey: &PublicKeyBinary,
-    rewardable_bytes: u64,
-) -> DataTransferSession {
-    use helium_proto::services::poc_mobile::DataTransferRadioAccessTechnology;
-    let req = DataTransferSessionReq {
-        data_transfer_usage: DataTransferEvent {
-            pub_key: pubkey.clone(),
-            upload_bytes: rewardable_bytes / 2,
-            download_bytes: rewardable_bytes / 2,
-            radio_access_technology: DataTransferRadioAccessTechnology::Wlan,
-            event_id: "event-id".to_string(),
-            payer: payer_key.clone(),
-            timestamp: Utc::now(),
-            signature: vec![],
-        },
-        rewardable_bytes,
-        pub_key: pubkey.clone(),
-        signature: vec![],
-        carrier_id: CarrierIdV2::Carrier9,
-        sampling: false,
-    };
-    DataTransferSession::from_req(&req, Utc::now())
-}
-
 async fn save_data_transfer_sessions(
     pool: &PgPool,
     sessions: &[(&PublicKeyBinary, &PublicKeyBinary, u64)],
 ) -> anyhow::Result<()> {
-    let mut txn = pool.begin().await?;
-    let sessions = sessions
-        .iter()
-        .map(|(payer, pubkey, amount)| mk_data_transfer_session(payer, pubkey, *amount))
-        .collect::<Vec<_>>();
-    pending_burns::save_data_transfer_sessions(&mut txn, &sessions).await?;
-    txn.commit().await?;
+    common::seed_sessions(pool, sessions).await?;
     Ok(())
 }
 
@@ -204,7 +170,7 @@ async fn daemon_processes_ingest_reports(pool: PgPool) -> anyhow::Result<()> {
         RoutingKeys::from_iter([PublicKeyBinary::from(vec![1])]),
     );
 
-    let burner = Burner::new(
+    let burner = common::burner(
         TestSolanaClientMap::default(),
         0,
         std::time::Duration::default(),
@@ -287,7 +253,7 @@ async fn daemon_burns_sessions(pool: PgPool) -> anyhow::Result<()> {
     // Burner with TestSolanaClientMap configured with sufficient payer balance.
     let solana = TestSolanaClientMap::default();
     solana.insert(&payer, 1_000_000_000).await;
-    let burner = Burner::new(solana, 0, std::time::Duration::default(), burned_writer);
+    let burner = common::burner(solana, 0, std::time::Duration::default(), burned_writer);
 
     // Keep reports channel sender alive so the daemon's ingest arm just blocks.
     let (_reports_tx, reports_rx) = tokio::sync::mpsc::channel(1);
@@ -417,7 +383,7 @@ async fn daemon_full_flow(pool: PgPool) -> anyhow::Result<()> {
     common::bans::record(&harness, [ban_report]).await?;
 
     // Solana mock configured with sufficient payer balance.
-    let burner = Burner::new(
+    let burner = common::burner(
         TestSolanaClientMap::with(&[(&payer, 1_000_000_000)]).await,
         0,
         std::time::Duration::default(),

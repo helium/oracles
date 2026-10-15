@@ -1,15 +1,8 @@
 use anyhow::Context;
-use chrono::Utc;
-use file_store_oracles::mobile_session::{DataTransferEvent, DataTransferSessionReq};
 use helium_crypto::PublicKeyBinary;
-use helium_proto::services::poc_mobile::CarrierIdV2;
 use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 use mobile_packet_verifier::{
-    burner::Burner,
-    bytes_to_dc,
-    iceberg::burned_session,
-    pending_burns::{self, DataTransferSession},
-    pending_txns,
+    burn_events, burner::Burner, bytes_to_dc, iceberg::burned_session, pending_burns, pending_txns,
 };
 use solana::{
     burn::{TestSolanaClientMap, BLOCKHASH_EXPIRY_MARGIN, BLOCKHASH_VALID_BLOCKS},
@@ -53,7 +46,7 @@ fn burn_checks_for_sufficient_balance(pool: PgPool) -> anyhow::Result<()> {
     assert_eq!(pre_burns.len(), 2, "2 burns for 2 payers");
 
     // Setup the Burner
-    let burner = Burner::new(
+    let burner = common::burner(
         solana_network.clone(),
         0,
         std::time::Duration::default(),
@@ -133,7 +126,7 @@ async fn test_confirm_pending_txns(pool: PgPool) -> anyhow::Result<()> {
         .set_block_height(1_000 + BLOCKHASH_EXPIRY_MARGIN + 1)
         .await;
 
-    let burner = Burner::new(
+    let burner = common::burner(
         solana_network.clone(),
         0,
         std::time::Duration::default(),
@@ -192,7 +185,7 @@ fn confirmed_pending_txns_writes_out_sessions(pool: PgPool) -> anyhow::Result<()
     .await?;
 
     let solana_network = TestSolanaClientMap::default();
-    let burner = Burner::new(
+    let burner = common::burner(
         solana_network.clone(),
         0,
         std::time::Duration::default(),
@@ -276,7 +269,7 @@ fn unconfirmed_pending_txn_moves_data_session_back_to_primary_table(
         .set_block_height(1_000 + BLOCKHASH_EXPIRY_MARGIN + 1)
         .await;
 
-    let burner = Burner::new(
+    let burner = common::burner(
         solana_network.clone(),
         0,
         std::time::Duration::default(),
@@ -326,7 +319,7 @@ fn failed_pending_txn_is_released_before_expiry(pool: PgPool) -> anyhow::Result<
     let solana_network = TestSolanaClientMap::default();
     solana_network.add_failed(signature).await;
 
-    let burner = Burner::new(
+    let burner = common::burner(
         solana_network.clone(),
         0,
         std::time::Duration::default(),
@@ -380,7 +373,7 @@ fn will_not_burn_when_pending_txns(pool: PgPool) -> anyhow::Result<()> {
     let solana_network = TestSolanaClientMap::default();
     solana_network.insert(&payer, 10_000).await;
 
-    let burner = Burner::new(
+    let burner = common::burner(
         solana_network.clone(),
         0,
         std::time::Duration::default(),
@@ -412,33 +405,6 @@ fn will_not_burn_when_pending_txns(pool: PgPool) -> anyhow::Result<()> {
     assert_eq!(total_rewardable, 12_000);
 
     Ok(())
-}
-
-fn mk_data_transfer_session(
-    payer_key: &PublicKeyBinary,
-    pubkey: &PublicKeyBinary,
-    rewardable_bytes: u64,
-) -> DataTransferSession {
-    use helium_proto::services::poc_mobile::DataTransferRadioAccessTechnology;
-    let req = DataTransferSessionReq {
-        data_transfer_usage: DataTransferEvent {
-            pub_key: pubkey.clone(),
-            upload_bytes: rewardable_bytes / 2,
-            download_bytes: rewardable_bytes / 2,
-            radio_access_technology: DataTransferRadioAccessTechnology::Wlan,
-            event_id: "event-id".to_string(),
-            payer: payer_key.clone(),
-            timestamp: Utc::now(),
-            signature: vec![],
-        },
-        rewardable_bytes,
-        pub_key: pubkey.clone(),
-        signature: vec![],
-        carrier_id: CarrierIdV2::Carrier9,
-        sampling: false,
-    };
-
-    DataTransferSession::from_req(&req, Utc::now())
 }
 
 #[sqlx::test]
@@ -485,7 +451,7 @@ fn pending_txn_from_previous_binary_is_held_until_the_chain_passes_its_bound(
     let solana_network = TestSolanaClientMap::default();
     solana_network.add_confirmed(Signature::new_unique()).await;
     solana_network.set_block_height(1_000).await;
-    let burner = Burner::new(
+    let burner = common::burner(
         solana_network.clone(),
         0,
         std::time::Duration::default(),
@@ -543,7 +509,7 @@ fn pending_txn_from_previous_binary_that_lands_late_is_burned(pool: PgPool) -> a
     let solana_network = TestSolanaClientMap::default();
     solana_network.add_confirmed(Signature::new_unique()).await;
     solana_network.set_block_height(1_000).await;
-    let burner = Burner::new(
+    let burner = common::burner(
         solana_network.clone(),
         0,
         std::time::Duration::default(),
@@ -585,7 +551,7 @@ async fn burn_setup(
     solana_network.insert(&payer, 10_000).await;
 
     let burn_writer = common::burn_writers(harness).await?;
-    let burner = Burner::new(
+    let burner = common::burner(
         solana_network.clone(),
         rpc_errors,
         std::time::Duration::default(),
@@ -655,7 +621,7 @@ fn settle_retries_rpc_errors_up_to_the_limit(pool: PgPool) -> anyhow::Result<()>
 #[sqlx::test]
 fn settle_past_the_rpc_error_limit_leaves_txn_for_next_cycle(pool: PgPool) -> anyhow::Result<()> {
     // Giving up must not release the burn: it may have landed. It stays
-    // pending, and the next cycle settles it.
+    // unresolved in the event log, and the next cycle settles it.
     let harness = common::setup_iceberg().await?;
     let solana_network = TestSolanaClientMap::default();
     solana_network.fail_submissions().await;
@@ -664,13 +630,13 @@ fn settle_past_the_rpc_error_limit_leaves_txn_for_next_cycle(pool: PgPool) -> an
 
     burner.burn(&pool).await?;
 
-    assert_eq!(pending_txns::pending_txn_count(&pool).await?, 1);
+    assert_eq!(burn_events::unresolved(&pool).await?.len(), 1);
     assert!(burned_session::get_all(harness.trino()).await?.is_empty());
 
     // The RPC recovers by the next cycle.
-    burner.confirm_pending_txns(&pool).await?;
+    burner.resolve_burns(&pool).await?;
 
-    assert_eq!(pending_txns::pending_txn_count(&pool).await?, 0);
+    assert!(burn_events::unresolved(&pool).await?.is_empty());
     assert_eq!(burned_session::get_all(harness.trino()).await?.len(), 1);
 
     Ok(())
@@ -681,7 +647,7 @@ fn settle_gives_up_at_the_timeout_and_leaves_txn_for_next_cycle(
     pool: PgPool,
 ) -> anyhow::Result<()> {
     // The burn neither finalizes nor expires, so it could still land. Giving
-    // up at the timeout must leave it pending, both after the send and in
+    // up at the timeout must leave it unresolved, both after the send and in
     // the next cycle.
     let harness = common::setup_iceberg().await?;
     let solana_network = TestSolanaClientMap::default();
@@ -692,13 +658,13 @@ fn settle_gives_up_at_the_timeout_and_leaves_txn_for_next_cycle(
 
     burner.burn(&pool).await?;
 
-    assert_eq!(pending_txns::pending_txn_count(&pool).await?, 1);
+    assert_eq!(burn_events::unresolved(&pool).await?.len(), 1);
     assert!(burned_session::get_all(harness.trino()).await?.is_empty());
 
-    let err = burner.confirm_pending_txns(&pool).await.unwrap_err();
+    let err = burner.resolve_burns(&pool).await.unwrap_err();
     assert!(format!("{err:#}").contains("still pending"), "{err:#}");
-    assert_eq!(pending_txns::pending_txn_count(&pool).await?, 1);
-    assert!(pending_burns::get_all_payer_burns(&pool).await?.is_empty());
+    assert_eq!(burn_events::unresolved(&pool).await?.len(), 1);
+    assert!(burned_session::get_all(harness.trino()).await?.is_empty());
 
     Ok(())
 }
@@ -707,17 +673,7 @@ async fn save_data_transfer_sessions(
     pool: &PgPool,
     sessions: &[(&PublicKeyBinary, &PublicKeyBinary, u64)],
 ) -> anyhow::Result<()> {
-    let mut txn = pool.begin().await?;
-
-    let sessions = sessions
-        .iter()
-        .map(|(payer, pubkey, amount)| mk_data_transfer_session(payer, pubkey, *amount))
-        .collect::<Vec<_>>();
-
-    pending_burns::save_data_transfer_sessions(&mut txn, &sessions).await?;
-
-    txn.commit().await?;
-
+    common::seed_sessions(pool, sessions).await?;
     Ok(())
 }
 
@@ -833,7 +789,7 @@ fn confirm_pending_txns_counts_each_outcome(pool: PgPool) -> anyhow::Result<()> 
     solana_network
         .set_block_height(1_000 + BLOCKHASH_EXPIRY_MARGIN + 1)
         .await;
-    let burner = Burner::new(
+    let burner = common::burner(
         solana_network,
         0,
         std::time::Duration::default(),
@@ -864,8 +820,8 @@ fn confirm_pending_txns_counts_each_outcome(pool: PgPool) -> anyhow::Result<()> 
 }
 
 #[sqlx::test]
-fn burn_left_pending_after_a_failed_send_is_counted_once(pool: PgPool) -> anyhow::Result<()> {
-    // The send fails and settling gives up, so the burn stays pending and
+fn burn_left_unresolved_after_a_failed_send_is_counted_once(pool: PgPool) -> anyhow::Result<()> {
+    // The send fails and settling gives up, so the burn stays unresolved and
     // nothing is counted yet. The next cycle settles it and counts it, once.
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
@@ -885,10 +841,10 @@ fn burn_left_pending_after_a_failed_send_is_counted_once(pool: PgPool) -> anyhow
         "nothing is counted while the burn may still land"
     );
 
-    let pending = pending_txns::fetch_all_pending_txns(&pool).await?;
-    solana_network.add_confirmed(pending[0].signature).await;
-    burner.confirm_pending_txns(&pool).await?;
-    burner.confirm_pending_txns(&pool).await?;
+    let unresolved = burn_events::unresolved(&pool).await?;
+    solana_network.add_confirmed(unresolved[0].signature).await;
+    burner.resolve_burns(&pool).await?;
+    burner.resolve_burns(&pool).await?;
 
     let counted = take_counted(&snapshotter);
     assert_eq!(

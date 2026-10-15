@@ -329,7 +329,7 @@ async fn run_burner(
     for (payer_key, balance) in underfunded {
         solana_network.insert(payer_key, *balance).await;
     }
-    mobile_packet_verifier::burner::Burner::new(
+    common::burner(
         solana_network.clone(),
         0,
         std::time::Duration::default(),
