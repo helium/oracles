@@ -239,39 +239,60 @@ pub(crate) fn group_by_multiplier(rows: &[DataTransferSession]) -> Vec<DataTrans
 /// Rows are priced one at a time, each at its own instant, then grouped by the
 /// multiplier that came back, then converted to data credits once per group.
 pub async fn get_all_payer_burns(conn: &Pool<Postgres>) -> anyhow::Result<Vec<PendingPayerBurn>> {
+    let burns = payer_burns(get_all(conn).await?)?;
+
+    // Set the gauge to what each payer actually owes. This is the first point
+    // where that is known: `accumulate` increments as bytes arrive, but it has
+    // no multiplier to apply and it groups by payer rather than by hotspot, so
+    // its running total is only an estimate.
+    //
+    // This runs before the balance check in `Burner::burn`, so a payer that
+    // cannot pay keeps a gauge showing its real debt, growing every cycle it
+    // fails to burn. That is the point of the metric.
+    for burn in &burns {
+        set_metric(&burn.payer, burn.total_dcs);
+    }
+
+    Ok(burns)
+}
+
+/// Split rows, each with its multiplier, by payer, and work out what each
+/// payer owes.
+pub fn payer_burns(
+    rows: impl IntoIterator<Item = DataTransferSession>,
+) -> anyhow::Result<Vec<PendingPayerBurn>> {
     let mut by_payer = HashMap::<PublicKeyBinary, Vec<DataTransferSession>>::new();
-    for row in get_all(conn).await? {
+    for row in rows {
         by_payer.entry(row.payer.clone()).or_default().push(row);
     }
 
     let mut burns = Vec::with_capacity(by_payer.len());
     for (payer, rows) in by_payer {
-        // Fail the whole burn rather than skip a group. A session we cannot
-        // price is not one to leave quietly out of a payer's bill. Nothing has
-        // been spent at this point.
-        let mut total_dcs = 0u64;
-        for session in group_by_multiplier(&rows) {
-            total_dcs += session.dc_to_burn()?;
-        }
-
-        // Set the gauge to what this payer actually owes. This is the first
-        // point where that is known: `accumulate` increments as bytes arrive,
-        // but it has no multiplier to apply and it groups by payer rather than
-        // by hotspot, so its running total is only an estimate.
-        //
-        // This runs before the balance check in `Burner::burn`, so a payer that
-        // cannot pay keeps a gauge showing its real debt, growing every cycle it
-        // fails to burn. That is the point of the metric.
-        set_metric(&payer, total_dcs);
-
         burns.push(PendingPayerBurn {
+            total_dcs: total_dcs(&rows)?,
             payer,
-            total_dcs,
             rows,
         });
     }
 
     Ok(burns)
+}
+
+/// The DC `rows` cost, billed the way a burn bills them.
+///
+/// Fails rather than skip a group. A session whose multiplier can't be
+/// applied is not one to leave quietly out of a payer's bill.
+pub fn total_dcs(rows: &[DataTransferSession]) -> anyhow::Result<u64> {
+    let mut total_dcs = 0u64;
+    for session in group_by_multiplier(rows) {
+        total_dcs += session.dc_to_burn()?;
+    }
+    Ok(total_dcs)
+}
+
+/// The rewardable bytes `rows` cover, before any price is applied.
+pub fn total_rewardable_bytes(rows: &[DataTransferSession]) -> u64 {
+    rows.iter().map(|row| row.rewardable_bytes as u64).sum()
 }
 
 pub async fn save_data_transfer_sessions(
@@ -350,13 +371,21 @@ fn merge_session(existing: &mut DataTransferSession, other: &DataTransferSession
     existing.last_timestamp = existing.last_timestamp.max(other.last_timestamp);
 }
 
-pub async fn delete_for_payer(
-    conn: &Pool<Postgres>,
+/// Delete a payer's rows from the given files.
+///
+/// The event-log burn leaves rows in `data_transfer_sessions` while a burn of
+/// them is in flight, and deletes exactly the ones it paid for once it lands.
+/// The table then holds what the `pending_txns` burn expects to find in it
+/// after a rollback: sessions not yet burned, and sessions still in flight.
+pub async fn delete_files(
+    txn: &mut Transaction<'_, Postgres>,
     payer: &PublicKeyBinary,
+    files: &[DateTime<Utc>],
 ) -> anyhow::Result<()> {
-    sqlx::query("DELETE FROM data_transfer_sessions WHERE payer = $1")
+    sqlx::query("DELETE FROM data_transfer_sessions WHERE payer = $1 AND last_timestamp = ANY($2)")
         .bind(payer)
-        .execute(conn)
+        .bind(files)
+        .execute(&mut **txn)
         .await?;
 
     Ok(())

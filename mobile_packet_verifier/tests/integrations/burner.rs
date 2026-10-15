@@ -23,7 +23,7 @@ use crate::common;
 #[sqlx::test]
 fn burn_checks_for_sufficient_balance(pool: PgPool) -> anyhow::Result<()> {
     let harness = common::setup_iceberg().await?;
-    let burn_writer = harness.get_table_writer(burned_session::TABLE_NAME).await?;
+    let burn_writer = common::burn_writers(&harness).await?;
 
     let payer_insufficent = PublicKeyBinary::from(vec![1]);
     let payer_sufficient = PublicKeyBinary::from(vec![2]);
@@ -95,7 +95,7 @@ fn burn_checks_for_sufficient_balance(pool: PgPool) -> anyhow::Result<()> {
 #[sqlx::test]
 async fn test_confirm_pending_txns(pool: PgPool) -> anyhow::Result<()> {
     let harness = common::setup_iceberg().await?;
-    let burn_writer = harness.get_table_writer(burned_session::TABLE_NAME).await?;
+    let burn_writer = common::burn_writers(&harness).await?;
 
     let payer_one = PublicKeyBinary::from(vec![1]);
     let payer_two = PublicKeyBinary::from(vec![2]);
@@ -167,7 +167,7 @@ fn confirmed_pending_txns_writes_out_sessions(pool: PgPool) -> anyhow::Result<()
     // Sessions written after the txn is pending should not be written.
 
     let harness = common::setup_iceberg().await?;
-    let burn_writer = harness.get_table_writer(burned_session::TABLE_NAME).await?;
+    let burn_writer = common::burn_writers(&harness).await?;
 
     let payer = PublicKeyBinary::from(vec![0]);
     let pubkey_one = PublicKeyBinary::from(vec![1]);
@@ -229,7 +229,7 @@ fn unconfirmed_pending_txn_moves_data_session_back_to_primary_table(
     // going to be written need to be moved back to being considered for burn.
 
     let harness = common::setup_iceberg().await?;
-    let burn_writer = harness.get_table_writer(burned_session::TABLE_NAME).await?;
+    let burn_writer = common::burn_writers(&harness).await?;
 
     let payer = PublicKeyBinary::from(vec![0]);
     let pubkey_one = PublicKeyBinary::from(vec![1]);
@@ -312,7 +312,7 @@ fn failed_pending_txn_is_released_before_expiry(pool: PgPool) -> anyhow::Result<
     // expire.
 
     let harness = common::setup_iceberg().await?;
-    let burn_writer = harness.get_table_writer(burned_session::TABLE_NAME).await?;
+    let burn_writer = common::burn_writers(&harness).await?;
 
     let payer = PublicKeyBinary::from(vec![0]);
     let pubkey = PublicKeyBinary::from(vec![1]);
@@ -352,7 +352,7 @@ fn will_not_burn_when_pending_txns(pool: PgPool) -> anyhow::Result<()> {
     // Nothing should happen until the pending_txns are gone.
 
     let harness = common::setup_iceberg().await?;
-    let burn_writer = harness.get_table_writer(burned_session::TABLE_NAME).await?;
+    let burn_writer = common::burn_writers(&harness).await?;
 
     let payer = PublicKeyBinary::from(vec![0]);
     let pubkey_one = PublicKeyBinary::from(vec![1]);
@@ -397,7 +397,9 @@ fn will_not_burn_when_pending_txns(pool: PgPool) -> anyhow::Result<()> {
 
     // Remove pending burn.
     // Data Transfer Sessions should go through now.
-    pending_txns::remove_pending_txn_failure(&pool, &signature).await?;
+    let mut txn = pool.begin().await?;
+    pending_txns::remove_pending_txn_failure(&mut txn, &signature).await?;
+    txn.commit().await?;
     burner.burn(&pool).await.context("burning after ")?;
 
     // Written sessions should be all combined values
@@ -471,7 +473,7 @@ fn pending_txn_from_previous_binary_is_held_until_the_chain_passes_its_bound(
     // chain passes a bound taken from the chain, and the bound is stored so
     // later cycles don't move it.
     let harness = common::setup_iceberg().await?;
-    let burn_writer = harness.get_table_writer(burned_session::TABLE_NAME).await?;
+    let burn_writer = common::burn_writers(&harness).await?;
 
     let payer = PublicKeyBinary::from(vec![0]);
     let pubkey = PublicKeyBinary::from(vec![1]);
@@ -530,7 +532,7 @@ fn pending_txn_from_previous_binary_that_lands_late_is_burned(pool: PgPool) -> a
     // the chain stalls. It has to be recorded as burned, not released and
     // burned again.
     let harness = common::setup_iceberg().await?;
-    let burn_writer = harness.get_table_writer(burned_session::TABLE_NAME).await?;
+    let burn_writer = common::burn_writers(&harness).await?;
 
     let payer = PublicKeyBinary::from(vec![0]);
     let pubkey = PublicKeyBinary::from(vec![1]);
@@ -582,7 +584,7 @@ async fn burn_setup(
     save_data_transfer_sessions(pool, &[(&payer, &pubkey, 1_000)]).await?;
     solana_network.insert(&payer, 10_000).await;
 
-    let burn_writer = harness.get_table_writer(burned_session::TABLE_NAME).await?;
+    let burn_writer = common::burn_writers(harness).await?;
     let burner = Burner::new(
         solana_network.clone(),
         rpc_errors,
@@ -792,7 +794,7 @@ fn confirm_pending_txns_counts_each_outcome(pool: PgPool) -> anyhow::Result<()> 
     let _recorder = metrics::set_default_local_recorder(&recorder);
 
     let harness = common::setup_iceberg().await?;
-    let burn_writer = harness.get_table_writer(burned_session::TABLE_NAME).await?;
+    let burn_writer = common::burn_writers(&harness).await?;
 
     let landed = PublicKeyBinary::from(vec![1]);
     let expired = PublicKeyBinary::from(vec![2]);

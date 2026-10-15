@@ -13,7 +13,7 @@ use mobile_packet_verifier::{
 };
 use sqlx::{types::Uuid, PgPool};
 
-use crate::common::hotspot_inventory::MobileHotspotInventory;
+use crate::common::{self, hotspot_inventory::MobileHotspotInventory};
 
 /// `pending_dc_burn` reads 0 for payers that burned, and their real debt for a
 /// payer that did not.
@@ -42,9 +42,7 @@ async fn burn_metric_reports_0_for_burned_payers_and_the_debt_for_stuck_ones(
     let invalid_session_writer = harness
         .get_table_writer(iceberg::invalid_session::TABLE_NAME)
         .await?;
-    let burn_writer = harness
-        .get_table_writer(iceberg::burned_session::TABLE_NAME)
-        .await?;
+    let burn_writer = common::burn_writers(&harness).await?;
 
     let payer_key =
         PublicKeyBinary::from_str("112c85vbMr7afNc88QhTginpDEVNC5miouLWJstsX6mCaLxf8WRa")?;
@@ -188,9 +186,7 @@ async fn burned_dc_is_split_by_multiplier(pool: PgPool) -> anyhow::Result<()> {
     let invalid_session_writer = harness
         .get_table_writer(iceberg::invalid_session::TABLE_NAME)
         .await?;
-    let burn_writer = harness
-        .get_table_writer(iceberg::burned_session::TABLE_NAME)
-        .await?;
+    let burn_writer = common::burn_writers(&harness).await?;
 
     // Its own payer, because the exporter is shared with the other tests here.
     let payer_key = PublicKeyBinary::from(vec![7]);
@@ -323,7 +319,7 @@ async fn run_burner(
     pool: &PgPool,
     funded: &[&PublicKeyBinary],
     underfunded: &[(&PublicKeyBinary, u64)],
-    iceberg_writer: iceberg::BurnedDataTransferWriter,
+    iceberg_writer: mobile_packet_verifier::burner::BurnWriters,
 ) -> anyhow::Result<()> {
     let solana_network = solana::burn::TestSolanaClientMap::default();
     // `burn` visits every payer with pending rows, and asks each for a balance.

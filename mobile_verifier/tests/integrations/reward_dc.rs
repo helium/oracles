@@ -431,6 +431,7 @@ impl DataSession {
             first_timestamp: self.timestamp.into(),
             last_timestamp: self.timestamp.into(),
             burn_timestamp: self.timestamp.into(),
+            signature: None,
         }
     }
 }

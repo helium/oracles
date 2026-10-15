@@ -2,6 +2,7 @@ extern crate tls_init;
 
 pub mod accumulate;
 pub mod banning;
+pub mod burn_events;
 pub mod burner;
 pub mod daemon;
 pub mod event_ids;
@@ -10,7 +11,9 @@ pub mod iceberg;
 pub mod multiplier;
 pub mod pending_burns;
 pub mod pending_txns;
+pub mod rollup;
 pub mod routing;
+pub mod sessions;
 pub mod settings;
 
 const BYTES_PER_DC: u64 = 100_000;

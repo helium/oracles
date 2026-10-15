@@ -26,6 +26,12 @@ enable_solana_integration = "false"
 # Comma separated list of b58 keys (required)
 routing_keys = ""
 
+# The first ingest file timestamp from which every session is in the Postgres
+# `sessions` table and every burn is in the burn event log. Set it an hour
+# after the first deploy that logs burns, and again after any rollback past
+# that deploy. Until it is set, burns are not compared against the event log.
+# burn_events_floor = "2026-10-20T00:00:00Z"
+
 # How often the in-memory snapshot of known gateways is refreshed from Trino.
 # Default: 1 hour
 # gateway_refresh_interval = "1 hour"

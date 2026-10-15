@@ -77,7 +77,7 @@ fn report(
 
 /// Record a granted multiplier as taking effect at `effective`, the way the
 /// ticket ingestor does.
-async fn grant(
+async fn grant_multiplier(
     pool: &PgPool,
     gateway: &PublicKeyBinary,
     value: rust_decimal::Decimal,
@@ -181,7 +181,7 @@ async fn a_multiplier_scales_what_is_burned(pool: PgPool) -> anyhow::Result<()> 
     let gw = gateway(1);
     let now = Utc::now();
 
-    grant(&pool, &gw, dec!(1.5), now - Duration::hours(1)).await?;
+    grant_multiplier(&pool, &gw, dec!(1.5), now - Duration::hours(1)).await?;
     accumulate(
         &pool,
         std::slice::from_ref(&gw),
@@ -203,7 +203,7 @@ async fn the_multiplier_rounds_down(pool: PgPool) -> anyhow::Result<()> {
     let gw = gateway(1);
     let now = Utc::now();
 
-    grant(&pool, &gw, dec!(1.5), now - Duration::hours(1)).await?;
+    grant_multiplier(&pool, &gw, dec!(1.5), now - Duration::hours(1)).await?;
     accumulate(
         &pool,
         std::slice::from_ref(&gw),
@@ -237,7 +237,7 @@ async fn bytes_convert_to_dc_before_the_multiplier_is_applied(pool: PgPool) -> a
     let gw = gateway(1);
     let now = Utc::now();
 
-    grant(&pool, &gw, dec!(1.5), now - Duration::hours(1)).await?;
+    grant_multiplier(&pool, &gw, dec!(1.5), now - Duration::hours(1)).await?;
     accumulate(
         &pool,
         std::slice::from_ref(&gw),
@@ -284,7 +284,7 @@ async fn a_ticket_processed_late_still_prices_the_session_it_predates(
 
     // The ticket is processed afterwards, but took effect five minutes before
     // the data moved.
-    grant(&pool, &gw, dec!(1.5), session_ts - Duration::minutes(5)).await?;
+    grant_multiplier(&pool, &gw, dec!(1.5), session_ts - Duration::minutes(5)).await?;
 
     // 200,000 bytes -> 2 DC -> x1.5 -> 3.
     assert_eq!(
@@ -312,7 +312,7 @@ async fn a_ticket_does_not_reach_back_over_older_sessions(pool: PgPool) -> anyho
     .await?;
 
     // Effective an hour *after* the data moved.
-    grant(&pool, &gw, dec!(5), session_ts + Duration::hours(1)).await?;
+    grant_multiplier(&pool, &gw, dec!(5), session_ts + Duration::hours(1)).await?;
 
     assert_eq!(
         pending_dc(&pool).await?,
@@ -330,10 +330,10 @@ async fn the_newest_grant_in_force_wins(pool: PgPool) -> anyhow::Result<()> {
     let gw = gateway(1);
     let session_ts = Utc::now() - Duration::hours(1);
 
-    grant(&pool, &gw, dec!(5), session_ts - Duration::hours(2)).await?;
-    grant(&pool, &gw, dec!(2), session_ts - Duration::minutes(30)).await?;
+    grant_multiplier(&pool, &gw, dec!(5), session_ts - Duration::hours(2)).await?;
+    grant_multiplier(&pool, &gw, dec!(2), session_ts - Duration::minutes(30)).await?;
     // Superseded by nothing yet: this one is in the future relative to the data.
-    grant(&pool, &gw, dec!(3), session_ts + Duration::hours(1)).await?;
+    grant_multiplier(&pool, &gw, dec!(3), session_ts + Duration::hours(1)).await?;
 
     accumulate(
         &pool,
@@ -356,8 +356,8 @@ async fn a_reset_to_one_takes_effect_like_any_other_grant(pool: PgPool) -> anyho
     let gw = gateway(1);
     let session_ts = Utc::now() - Duration::hours(1);
 
-    grant(&pool, &gw, dec!(5), session_ts - Duration::hours(2)).await?;
-    grant(&pool, &gw, dec!(1), session_ts - Duration::minutes(10)).await?;
+    grant_multiplier(&pool, &gw, dec!(5), session_ts - Duration::hours(2)).await?;
+    grant_multiplier(&pool, &gw, dec!(1), session_ts - Duration::minutes(10)).await?;
 
     accumulate(
         &pool,
@@ -380,7 +380,7 @@ async fn a_multiplier_does_not_leak_between_hotspots(pool: PgPool) -> anyhow::Re
     let plain = gateway(2);
     let now = Utc::now();
 
-    grant(&pool, &multiplied, dec!(5), now - Duration::hours(1)).await?;
+    grant_multiplier(&pool, &multiplied, dec!(5), now - Duration::hours(1)).await?;
     accumulate(
         &pool,
         &[multiplied.clone(), plain.clone()],
@@ -413,7 +413,7 @@ async fn bytes_from_several_files_convert_together(pool: PgPool) -> anyhow::Resu
     let gw = gateway(1);
     let start = Utc::now() - Duration::hours(1);
 
-    grant(&pool, &gw, dec!(1.5), start - Duration::hours(1)).await?;
+    grant_multiplier(&pool, &gw, dec!(1.5), start - Duration::hours(1)).await?;
     for (i, event) in ["a", "b", "c"].iter().enumerate() {
         accumulate(
             &pool,
@@ -512,7 +512,7 @@ async fn a_ticket_mid_window_splits_the_burn_at_the_boundary(pool: PgPool) -> an
     .await?;
 
     // Only now is the ticket processed, taking effect at 1:30.
-    grant(&pool, &gw, dec!(1.5), one_thirty).await?;
+    grant_multiplier(&pool, &gw, dec!(1.5), one_thirty).await?;
 
     // 600,000 -> 6 DC at 1x   -> 6
     // 500,000 -> 5 DC at 1.5x -> 7 (7.5 floored)
@@ -537,7 +537,7 @@ async fn each_side_of_the_boundary_carries_its_own_bytes(pool: PgPool) -> anyhow
     use mobile_packet_verifier::{burner::Burner, iceberg::burned_session};
 
     let harness = common::setup_iceberg().await?;
-    let burn_writer = harness.get_table_writer(burned_session::TABLE_NAME).await?;
+    let burn_writer = common::burn_writers(&harness).await?;
 
     let gw = gateway(1);
     let boundary = Utc::now() - Duration::minutes(30);
@@ -566,7 +566,7 @@ async fn each_side_of_the_boundary_carries_its_own_bytes(pool: PgPool) -> anyhow
         boundary + Duration::minutes(15),
     )
     .await?;
-    grant(&pool, &gw, dec!(1.5), boundary).await?;
+    grant_multiplier(&pool, &gw, dec!(1.5), boundary).await?;
 
     let solana = solana::burn::TestSolanaClientMap::default();
     solana.insert(&payer(), 1_000_000).await;
@@ -602,12 +602,12 @@ async fn the_burned_record_carries_the_multiplier(pool: PgPool) -> anyhow::Resul
     use mobile_packet_verifier::{burner::Burner, iceberg::burned_session};
 
     let harness = common::setup_iceberg().await?;
-    let burn_writer = harness.get_table_writer(burned_session::TABLE_NAME).await?;
+    let burn_writer = common::burn_writers(&harness).await?;
 
     let gw = gateway(1);
     let now = Utc::now();
 
-    grant(&pool, &gw, dec!(1.5), now - Duration::hours(1)).await?;
+    grant_multiplier(&pool, &gw, dec!(1.5), now - Duration::hours(1)).await?;
     accumulate(
         &pool,
         std::slice::from_ref(&gw),
@@ -632,7 +632,7 @@ async fn the_burned_record_carries_the_multiplier(pool: PgPool) -> anyhow::Resul
     let stored: rust_decimal::Decimal = burned[0]
         .multiplier
         .as_ref()
-        .expect("the burned record must state the multiplier it was priced at")
+        .expect("the burned record must state the multiplier it was billed at")
         .as_string()
         .parse()?;
     assert_eq!(stored, dec!(1.5));
@@ -653,12 +653,12 @@ async fn a_frozen_multiplier_survives_the_pending_round_trip(pool: PgPool) -> an
     use solana::Signature;
 
     let harness = common::setup_iceberg().await?;
-    let burn_writer = harness.get_table_writer(burned_session::TABLE_NAME).await?;
+    let burn_writer = common::burn_writers(&harness).await?;
 
     let gw = gateway(1);
     let now = Utc::now();
 
-    grant(&pool, &gw, dec!(1.5), now - Duration::hours(1)).await?;
+    grant_multiplier(&pool, &gw, dec!(1.5), now - Duration::hours(1)).await?;
     accumulate(
         &pool,
         std::slice::from_ref(&gw),
@@ -734,7 +734,10 @@ mod which_grant_wins {
         )
         .await?;
         let dc = pending_dc(pool).await?;
-        pending_burns::delete_for_payer(pool, &payer()).await?;
+        sqlx::query("DELETE FROM data_transfer_sessions WHERE payer = $1")
+            .bind(payer())
+            .execute(pool)
+            .await?;
         Ok(dc)
     }
 
@@ -746,9 +749,9 @@ mod which_grant_wins {
         let now = Utc::now();
 
         // Issued second, recorded first.
-        grant(&pool, &gw, dec!(1), now - Duration::hours(1)).await?;
+        grant_multiplier(&pool, &gw, dec!(1), now - Duration::hours(1)).await?;
         // Issued first, recorded second, and must lose.
-        grant(&pool, &gw, dec!(5), now - Duration::hours(3)).await?;
+        grant_multiplier(&pool, &gw, dec!(5), now - Duration::hours(3)).await?;
 
         assert_eq!(
             dc_for(&pool, &gw, "a").await?,
@@ -767,12 +770,12 @@ mod which_grant_wins {
         let now = Utc::now();
         let issued = now - Duration::hours(3);
 
-        grant(&pool, &gw, dec!(5), issued).await?;
-        grant(&pool, &gw, dec!(1), now - Duration::hours(1)).await?;
+        grant_multiplier(&pool, &gw, dec!(5), issued).await?;
+        grant_multiplier(&pool, &gw, dec!(1), now - Duration::hours(1)).await?;
         assert_eq!(dc_for(&pool, &gw, "before").await?, 2, "revoked");
 
         // The attacker resends the original, byte for byte.
-        grant(&pool, &gw, dec!(5), issued).await?;
+        grant_multiplier(&pool, &gw, dec!(5), issued).await?;
 
         assert_eq!(
             dc_for(&pool, &gw, "after").await?,
@@ -790,8 +793,8 @@ mod which_grant_wins {
         let gw = gateway(1);
         let issued = Utc::now() - Duration::hours(1);
 
-        grant(&pool, &gw, dec!(1.5), issued).await?;
-        grant(&pool, &gw, dec!(1.50), issued).await?;
+        grant_multiplier(&pool, &gw, dec!(1.5), issued).await?;
+        grant_multiplier(&pool, &gw, dec!(1.50), issued).await?;
 
         // 2 DC x1.5 = 3. Two rows racing would still give 3, so also check
         // there is only one.
@@ -924,7 +927,7 @@ mod which_grant_wins {
         let values = [dec!(1), dec!(1.3), dec!(1.5), dec!(2.25), dec!(5)];
 
         for (i, value) in values.iter().enumerate() {
-            grant(&pool, &gateway(i as u8 + 1), *value, issued).await?;
+            grant_multiplier(&pool, &gateway(i as u8 + 1), *value, issued).await?;
         }
 
         let mut stored: Vec<rust_decimal::Decimal> = sqlx::query_scalar(

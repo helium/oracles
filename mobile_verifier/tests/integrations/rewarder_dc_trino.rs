@@ -29,6 +29,7 @@ fn make_burned_session(
         first_timestamp: burn.into(),
         last_timestamp: burn.into(),
         burn_timestamp: burn.into(),
+        signature: None,
     }
 }
 

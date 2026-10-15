@@ -6,6 +6,7 @@ pub mod banning;
 pub mod burn_metric;
 pub mod burner;
 pub mod daemon;
+pub mod event_log;
 pub mod gateway_sharing;
 pub mod gateway_trino;
 pub mod multiplier_tickets;

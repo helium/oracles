@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use helium_crypto::PublicKeyBinary;
 use solana::Signature;
-use sqlx::{postgres::PgRow, FromRow, PgPool, Row};
+use sqlx::{postgres::PgRow, FromRow, PgPool, Postgres, Row, Transaction};
 
 use crate::pending_burns::{self, DataTransferSession};
 
@@ -80,6 +80,27 @@ pub async fn add_pending_txn(
     priced: &[DataTransferSession],
 ) -> Result<(), sqlx::Error> {
     let mut txn = conn.begin().await?;
+    insert_pending_txn(
+        &mut txn,
+        payer,
+        amount,
+        signature,
+        last_valid_block_height,
+        priced,
+    )
+    .await?;
+    txn.commit().await
+}
+
+/// [`add_pending_txn`], in the caller's transaction.
+pub async fn insert_pending_txn(
+    txn: &mut Transaction<'_, Postgres>,
+    payer: &PublicKeyBinary,
+    amount: u64,
+    signature: &Signature,
+    last_valid_block_height: u64,
+    priced: &[DataTransferSession],
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         r#"
         INSERT INTO pending_txns (signature, payer, amount, time_of_submission, last_valid_block_height)
@@ -91,7 +112,7 @@ pub async fn add_pending_txn(
     .bind(amount as i64)
     .bind(Utc::now())
     .bind(last_valid_block_height as i64)
-    .execute(&mut *txn)
+    .execute(&mut **txn)
     .await?;
 
     // The multiplier comes from `priced`, not from the row, because
@@ -155,10 +176,9 @@ pub async fn add_pending_txn(
             .collect::<Vec<_>>(),
     )
     .bind(priced.iter().map(|s| s.multiplier()).collect::<Vec<_>>())
-    .execute(&mut *txn)
+    .execute(&mut **txn)
     .await?;
 
-    txn.commit().await?;
     Ok(())
 }
 
@@ -192,13 +212,12 @@ pub async fn bound_unrecorded_expiry(
 }
 
 pub async fn remove_pending_txn_failure(
-    conn: &PgPool,
+    txn: &mut Transaction<'_, Postgres>,
     signature: &Signature,
 ) -> anyhow::Result<()> {
-    let mut txn = conn.begin().await?;
     sqlx::query("DELETE FROM pending_txns WHERE signature = $1")
         .bind(signature.to_string())
-        .execute(&mut *txn)
+        .execute(&mut **txn)
         .await?;
 
     // Move pending data sessions back to the main table
@@ -210,32 +229,28 @@ pub async fn remove_pending_txn_failure(
         "#,
     )
     .bind(signature.to_string())
-    .fetch_all(&mut *txn)
+    .fetch_all(&mut **txn)
     .await?;
 
-    pending_burns::save_data_transfer_sessions(&mut txn, &transfer_sessions).await?;
-
-    txn.commit().await?;
+    pending_burns::save_data_transfer_sessions(txn, &transfer_sessions).await?;
 
     Ok(())
 }
 
 pub async fn remove_pending_txn_success(
-    conn: &PgPool,
+    txn: &mut Transaction<'_, Postgres>,
     signature: &Signature,
 ) -> Result<(), sqlx::Error> {
-    let mut txn = conn.begin().await?;
     sqlx::query("DELETE FROM pending_txns WHERE signature = $1")
         .bind(signature.to_string())
-        .execute(&mut *txn)
+        .execute(&mut **txn)
         .await?;
 
     sqlx::query("DELETE FROM pending_data_transfer_sessions WHERE signature = $1")
         .bind(signature.to_string())
-        .execute(&mut *txn)
+        .execute(&mut **txn)
         .await?;
 
-    txn.commit().await?;
     Ok(())
 }
 

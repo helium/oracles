@@ -156,9 +156,7 @@ async fn daemon_processes_ingest_reports(pool: PgPool) -> anyhow::Result<()> {
     let invalid_session_writer = harness
         .get_table_writer(iceberg::invalid_session::TABLE_NAME)
         .await?;
-    let burned_writer = harness
-        .get_table_writer(iceberg::burned_session::TABLE_NAME)
-        .await?;
+    let burned_writer = common::burn_writers(&harness).await?;
 
     let awsl = AwsLocal::new().await;
     awsl.create_bucket().await?;
@@ -272,9 +270,7 @@ async fn daemon_burns_sessions(pool: PgPool) -> anyhow::Result<()> {
     let invalid_session_writer = harness
         .get_table_writer(iceberg::invalid_session::TABLE_NAME)
         .await?;
-    let burned_writer = harness
-        .get_table_writer(iceberg::burned_session::TABLE_NAME)
-        .await?;
+    let burned_writer = common::burn_writers(&harness).await?;
 
     // Seed a pending burn directly (bypass the ingest path).
     let payer = PublicKeyBinary::from(vec![1]);
@@ -378,9 +374,7 @@ async fn daemon_full_flow(pool: PgPool) -> anyhow::Result<()> {
     let invalid_session_writer = harness
         .get_table_writer(iceberg::invalid_session::TABLE_NAME)
         .await?;
-    let burned_writer = harness
-        .get_table_writer(iceberg::burned_session::TABLE_NAME)
-        .await?;
+    let burned_writer = common::burn_writers(&harness).await?;
 
     let awsl = AwsLocal::new().await;
     awsl.create_bucket().await?;

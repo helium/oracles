@@ -827,6 +827,100 @@ async fn record_index_counts_records_that_fail_to_decode(pool: PgPool) -> anyhow
     Ok(())
 }
 
+/// Ingest writes the Postgres copy of `data_transfer.sessions` with exactly the
+/// rows it writes to Iceberg, and saving a file again adds nothing.
+#[sqlx::test]
+async fn postgres_sessions_match_iceberg_sessions(pool: PgPool) -> anyhow::Result<()> {
+    let harness = common::setup_iceberg().await?;
+    let session_writer = harness
+        .get_table_writer(iceberg::session::TABLE_NAME)
+        .await?;
+    let invalid_session_writer = harness
+        .get_table_writer(iceberg::invalid_session::TABLE_NAME)
+        .await?;
+
+    let known = [
+        PublicKeyBinary::from(vec![1]),
+        PublicKeyBinary::from(vec![2]),
+    ];
+    let unknown = PublicKeyBinary::from(vec![3]);
+    common::hotspot_inventory::seed(
+        &harness,
+        known
+            .iter()
+            .map(|gw| MobileHotspotInventory::known(gw, Utc::now() - Duration::hours(1)))
+            .collect(),
+    )
+    .await?;
+    let resolver = common::gateway_resolver(&harness).await?;
+    let routing_keys: RoutingKeys = known.iter().cloned().collect();
+
+    let mut txn = pool.begin().await?;
+    let banned_radios = common::bans::resolver(&harness)
+        .await?
+        .banned_radios(Utc::now())
+        .await?;
+    handle_data_transfer_session_file(
+        &mut txn,
+        &session_writer,
+        &invalid_session_writer,
+        "test_write_id",
+        banned_radios,
+        &resolver,
+        &routing_keys,
+        Utc::now(),
+        futures::stream::iter(
+            [&known[0], &unknown, &known[1]]
+                .into_iter()
+                .map(|gw| make_report(gw).into()),
+        ),
+    )
+    .await?;
+    txn.commit().await?;
+
+    let iceberg_rows = iceberg::session::get_all(harness.trino()).await?;
+    let mut expected: Vec<(i64, i64, String, String, i64, String)> = iceberg_rows
+        .iter()
+        .map(|s| {
+            (
+                s.file_ts as i64,
+                s.record_index as i64,
+                s.payer.clone(),
+                s.data_transfer_event_pub_key.clone(),
+                s.rewardable_bytes as i64,
+                s.event_id.clone(),
+            )
+        })
+        .collect();
+    expected.sort();
+    assert_eq!(
+        expected.len(),
+        2,
+        "the unknown gateway's report is rejected"
+    );
+
+    async fn postgres_rows(
+        pool: &PgPool,
+    ) -> anyhow::Result<Vec<(i64, i64, String, String, i64, String)>> {
+        Ok(sqlx::query_as(
+            r#"
+            SELECT file_ts, record_index, payer, data_transfer_event_pub_key, rewardable_bytes, event_id
+            FROM sessions ORDER BY file_ts, record_index
+            "#,
+        )
+        .fetch_all(pool)
+        .await?)
+    }
+    assert_eq!(postgres_rows(&pool).await?, expected);
+
+    let mut txn = pool.begin().await?;
+    mobile_packet_verifier::sessions::save(&mut txn, &iceberg_rows).await?;
+    txn.commit().await?;
+    assert_eq!(postgres_rows(&pool).await?, expected);
+
+    Ok(())
+}
+
 /// A gateway written to the inventory *after* the resolver built its snapshot is
 /// not in that snapshot, so `is_gateway_known` must fall back to the per-pubkey
 /// Trino query — which finds it and marks the session valid.

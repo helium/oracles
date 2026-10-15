@@ -4,8 +4,8 @@ use helium_iceberg::{BoxedDataWriter, IntoBoxedDataWriter};
 // `data_transfer` schemas live in `helium-iceberg-oracles`; re-exported here so
 // existing `iceberg::*` paths keep resolving.
 pub use helium_iceberg_oracles::data_transfer::{
-    burned_session, invalid_session, multiplier_ticket_history, session,
-    IcebergBurnedDataTransferSession, IcebergDataTransferSession,
+    burn_event, burned_session, invalid_session, multiplier_ticket_history, session,
+    IcebergBurnEvent, IcebergBurnedDataTransferSession, IcebergDataTransferSession,
     IcebergInvalidDataTransferSession, IcebergMultiplierTicket, NAMESPACE, REASON_COLUMN,
 };
 
@@ -17,6 +17,8 @@ pub type InvalidDataTransferWriter = BoxedDataWriter<IcebergInvalidDataTransferS
 pub type BurnedDataTransferWriter = BoxedDataWriter<IcebergBurnedDataTransferSession>;
 /// HIP-150: every multiplier ticket seen, accepted or refused.
 pub type MultiplierTicketWriter = BoxedDataWriter<IcebergMultiplierTicket>;
+/// The burn event log, copied from Postgres.
+pub type BurnEventWriter = BoxedDataWriter<IcebergBurnEvent>;
 
 /// Every Iceberg writer this service uses.
 pub struct Writers {
@@ -24,11 +26,16 @@ pub struct Writers {
     pub invalid_session: InvalidDataTransferWriter,
     pub burned_session: BurnedDataTransferWriter,
     pub multiplier_ticket: MultiplierTicketWriter,
+    pub burn_event: BurnEventWriter,
 }
 
-/// Columns added to `sessions` and `invalid_sessions` after the tables were
-/// first created.
-const SESSION_KEY_COLUMNS: [&str; 2] = ["file_ts", "record_index"];
+/// Columns added to live tables after they were first created, which this
+/// binary writes.
+const ADDED_COLUMNS: [(&str, &[&str]); 3] = [
+    (session::TABLE_NAME, &["file_ts", "record_index"]),
+    (invalid_session::TABLE_NAME, &["file_ts", "record_index"]),
+    (burned_session::TABLE_NAME, &["signature"]),
+];
 
 pub async fn get_writers(settings: &helium_iceberg::Settings) -> anyhow::Result<Writers> {
     let catalog = settings.connect().await.context("connecting to catalog")?;
@@ -42,26 +49,30 @@ pub async fn get_writers(settings: &helium_iceberg::Settings) -> anyhow::Result<
         .create_table_if_not_exists(invalid_session::table_definition()?)
         .await?;
 
-    // `create_table_if_not_exists` never changes a table that already exists,
-    // so these columns reach the live tables only by ALTER TABLE. The writer
-    // serializes against the live schema and drops fields it lacks, so a
-    // missing column would lose its values without an error.
-    for table in [session::TABLE_NAME, invalid_session::TABLE_NAME] {
-        require_columns(&catalog, table, &SESSION_KEY_COLUMNS).await?;
-    }
-
     let burned_session_writer = catalog
         .create_table_if_not_exists(burned_session::table_definition()?)
         .await?;
     let multiplier_ticket_writer = catalog
         .create_table_if_not_exists(multiplier_ticket_history::table_definition()?)
         .await?;
+    let burn_event_writer = catalog
+        .create_table_if_not_exists(burn_event::table_definition()?)
+        .await?;
+
+    // `create_table_if_not_exists` never changes a table that already exists,
+    // so these columns reach the live tables only by ALTER TABLE. The writer
+    // serializes against the live schema and drops fields it lacks, so a
+    // missing column would lose its values without an error.
+    for (table, columns) in ADDED_COLUMNS {
+        require_columns(&catalog, table, columns).await?;
+    }
 
     Ok(Writers {
         session: session_writer.boxed(),
         invalid_session: invalid_session_writer.boxed(),
         burned_session: burned_session_writer.boxed(),
         multiplier_ticket: multiplier_ticket_writer.boxed(),
+        burn_event: burn_event_writer.boxed(),
     })
 }
 

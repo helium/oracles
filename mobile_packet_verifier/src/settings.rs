@@ -57,6 +57,13 @@ pub struct Settings {
         default = "default_txn_confirmation_check_interval"
     )]
     pub txn_confirmation_check_interval: Duration,
+    /// The first ingest file timestamp from which every session is in the
+    /// Postgres `sessions` table and every burn is in the burn event log. Set
+    /// it an hour after the first deploy that logs burns, and again after any
+    /// rollback past that deploy. Until it is set, burns are not compared
+    /// against the event log.
+    #[serde(default)]
+    pub burn_events_floor: Option<DateTime<Utc>>,
 
     /// HIP-150 data transfer multiplier tickets.
     pub multiplier: multiplier::MultiplierSettings,

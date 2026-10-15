@@ -1,12 +1,13 @@
 use crate::{
     accumulate::{accumulate_sessions, AccumulatedSessions},
     banning::{BanResolver, BannedRadios},
-    burner::Burner,
+    burner::{BurnWriters, Burner},
     event_ids::EventIdPurger,
     gateway::GatewayResolver,
     iceberg::{self, DataTransferWriter, InvalidDataTransferWriter},
     multiplier, pending_burns,
     routing::RoutingKeys,
+    sessions,
     settings::Settings,
 };
 use anyhow::{bail, Context, Result};
@@ -144,6 +145,9 @@ pub async fn handle_data_transfer_session_file(
     pending_burns::save_data_transfer_sessions(txn, &db_sessions)
         .await
         .context("saving to db")?;
+    sessions::save(txn, &iceberg_sessions)
+        .await
+        .context("saving sessions to db")?;
 
     iceberg_writer
         .write_idempotent(write_id, iceberg_sessions)
@@ -298,8 +302,12 @@ impl Cmd {
             solana,
             settings.txn_confirmation_retry_attempts,
             settings.txn_confirmation_check_interval,
-            burned_session_writer,
-        );
+            BurnWriters {
+                burned_sessions: burned_session_writer,
+                burn_events: writers.burn_event,
+            },
+        )
+        .with_floor(settings.burn_events_floor);
 
         let (reports, reports_server) = file_source::Continuous::prost_source()
             .state(pool.clone())

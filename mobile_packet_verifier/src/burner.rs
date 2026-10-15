@@ -1,4 +1,5 @@
 use anyhow::Context;
+use chrono::{DateTime, Utc};
 use file_store_oracles::mobile_transfer::ValidDataTransferSession;
 use helium_crypto::PublicKeyBinary;
 use solana::{
@@ -9,8 +10,11 @@ use sqlx::PgPool;
 use tracing::Instrument;
 
 use crate::{
-    iceberg::{burned_session::IcebergBurnedDataTransferSession, BurnedDataTransferWriter},
-    pending_burns, pending_txns,
+    burn_events::{self, Burn, Event, Source},
+    iceberg::{
+        burned_session::IcebergBurnedDataTransferSession, BurnEventWriter, BurnedDataTransferWriter,
+    },
+    pending_burns, pending_txns, rollup, sessions,
 };
 
 /// How long [`Burner::settle`] waits on a burn that is still pending before
@@ -18,12 +22,24 @@ use crate::{
 /// minutes of being signed.
 const SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
+/// How long a burned or empty row stays in `sessions` after its file.
+const SESSION_RETENTION: chrono::Duration = chrono::Duration::days(1);
+
+/// Where burns are recorded in Iceberg.
+#[derive(Clone)]
+pub struct BurnWriters {
+    pub burned_sessions: BurnedDataTransferWriter,
+    pub burn_events: BurnEventWriter,
+}
+
 pub struct Burner<S> {
     solana: S,
     failed_retry_attempts: usize,
     failed_check_interval: std::time::Duration,
     settle_timeout: std::time::Duration,
-    iceberg_writer: BurnedDataTransferWriter,
+    burned_sessions: BurnedDataTransferWriter,
+    burn_events: BurnEventWriter,
+    floor: Option<DateTime<Utc>>,
 }
 
 impl<S> Burner<S> {
@@ -31,14 +47,16 @@ impl<S> Burner<S> {
         solana: S,
         failed_retry_attempts: usize,
         failed_check_interval: std::time::Duration,
-        iceberg_writer: BurnedDataTransferWriter,
+        writers: BurnWriters,
     ) -> Self {
         Self {
             solana,
             failed_retry_attempts,
             failed_check_interval,
             settle_timeout: SETTLE_TIMEOUT,
-            iceberg_writer,
+            burned_sessions: writers.burned_sessions,
+            burn_events: writers.burn_events,
+            floor: None,
         }
     }
 
@@ -48,6 +66,14 @@ impl<S> Burner<S> {
         self.settle_timeout = settle_timeout;
         self
     }
+
+    /// The first file every burn of which is in the burn event log, and every
+    /// session of which is in the Postgres `sessions` table. Until it is set,
+    /// the event-log burn is not compared against the `pending_txns` one.
+    pub fn with_floor(mut self, floor: Option<DateTime<Utc>>) -> Self {
+        self.floor = floor;
+        self
+    }
 }
 
 impl<S> Burner<S>
@@ -55,10 +81,20 @@ where
     S: SolanaNetwork,
 {
     pub async fn confirm_and_burn(&self, pool: &PgPool) -> anyhow::Result<()> {
+        burn_events::sync_to_iceberg(pool, &self.burn_events)
+            .await
+            .context("copying burn events to iceberg")?;
         self.confirm_pending_txns(pool)
             .await
             .context("confirming pending txns")?;
+        self.resolve_burns(pool).await.context("resolving burns")?;
         self.burn(pool).await.context("burning")?;
+
+        match sessions::purge(pool, Utc::now() - SESSION_RETENTION).await {
+            Ok(purged) => tracing::info!(purged, "purged sessions"),
+            Err(err) => tracing::warn!(?err, "failed to purge sessions"),
+        }
+
         Ok(())
     }
 
@@ -76,23 +112,83 @@ where
             tracing::info!(?pending, burned, "settled pending txn");
 
             if burned {
-                let sessions =
-                    pending_txns::get_pending_data_sessions_for_signature(pool, &signature).await?;
-
-                let written =
-                    write_burned_data_transfer_sessions(sessions, &self.iceberg_writer).await?;
-
-                pending_txns::remove_pending_txn_success(pool, &signature).await?;
-                count_settled_burn(&pending.payer, pending.amount, true);
-                count_burned_by_multiplier(&written);
-                // The gauge still includes this burn. `burn` runs next and
-                // sets it again for every payer with sessions left, so the 0
-                // stays only for a payer with none.
-                pending_burns::set_metric(&pending.payer, 0);
+                self.pending_burned(pool, &signature, &pending.payer, pending.amount)
+                    .await?;
             } else {
-                pending_txns::remove_pending_txn_failure(pool, &signature).await?;
-                count_settled_burn(&pending.payer, pending.amount, false);
+                self.pending_failed(pool, &signature, &pending.payer, pending.amount)
+                    .await?;
             }
+        }
+
+        Ok(())
+    }
+
+    /// Settle every burn in the event log that has no outcome.
+    ///
+    /// This runs after [`Self::confirm_pending_txns`], which records the
+    /// outcome of every burn that still has a pending txn. A burn still
+    /// unresolved here was submitted by the event-log burn, or was submitted
+    /// by this binary and then settled by one that does not write events,
+    /// after a rollback.
+    pub async fn resolve_burns(&self, pool: &PgPool) -> anyhow::Result<()> {
+        for burn in burn_events::unresolved(pool).await? {
+            let burned = self
+                .settle(&burn.signature, burn.last_valid_block_height)
+                .await?;
+            tracing::info!(%burn, source = burn.source.as_str(), burned, "resolved burn");
+
+            let mut txn = pool.begin().await?;
+            let mut written = Vec::new();
+            match (burned, burn.source) {
+                (false, _) => {
+                    burn_events::record(&mut txn, Event::Failed, &burn).await?;
+                }
+                // Whichever binary settled its pending txn wrote the burned
+                // sessions then, and without a key that would make writing
+                // them again a no-op.
+                (true, Source::PendingTxns) => {
+                    burn_events::record(&mut txn, Event::Burned, &burn).await?;
+                }
+                (true, Source::EventLog) => {
+                    let rows = rollup::postgres_burn(pool, &burn.payer, &burn.file_ts).await?;
+                    let rewardable_bytes = pending_burns::total_rewardable_bytes(&rows);
+                    anyhow::ensure!(
+                        rewardable_bytes == burn.rewardable_bytes,
+                        "burn {burn} paid for {} rewardable bytes, but its sessions come to {rewardable_bytes}",
+                        burn.rewardable_bytes
+                    );
+                    // The same rows, so only their price can have changed: a
+                    // ticket processed since the burn was sent. The charge has
+                    // landed either way, so the burn is recorded at today's
+                    // price rather than left unresolved.
+                    let priced = pending_burns::total_dcs(&rows)?;
+                    if priced != burn.dc_amount {
+                        tracing::warn!(
+                            %burn,
+                            charged = burn.dc_amount,
+                            priced,
+                            "burn's sessions price differently than when it was sent"
+                        );
+                        metrics::counter!("burn_repriced", "payer" => burn.payer.to_string())
+                            .increment(1);
+                    }
+                    written = self
+                        .write_burned_sessions(pending_burns::group_by_multiplier(&rows), &burn)
+                        .await?;
+                    burn_events::record(&mut txn, Event::Burned, &burn).await?;
+                    pending_burns::delete_files(&mut txn, &burn.payer, &burn.files()).await?;
+                }
+            }
+            txn.commit().await?;
+            // A burn from `pending_txns` was counted by whichever binary
+            // removed its pending txn. One from the event log is counted here,
+            // where its outcome is recorded.
+            if matches!(burn.source, Source::EventLog) {
+                count_settled_burn(&burn.payer, burn.dc_amount, burned);
+                count_burned_by_multiplier(&written);
+            }
+
+            burn_events::sync_to_iceberg(pool, &self.burn_events).await?;
         }
 
         Ok(())
@@ -105,11 +201,24 @@ where
             return Ok(());
         }
 
+        // A burn in flight could still land, so nothing it names can be burned
+        // again until it settles.
+        let unresolved = burn_events::unresolved(pool).await?;
+        anyhow::ensure!(
+            unresolved.is_empty(),
+            "{} burns are unresolved, not burning",
+            unresolved.len()
+        );
+
+        if let Some(floor) = self.floor {
+            if let Err(err) = self.compare_with_event_log(pool, floor).await {
+                tracing::warn!(?err, "failed to compare burns with the event log");
+            }
+        }
+
         for payer_pending_burn in pending_burns::get_all_payer_burns(pool).await? {
             let total_dcs = payer_pending_burn.total_dcs;
             let payer = payer_pending_burn.payer.clone();
-            // Groups for the record, the per-file rows behind them for the move.
-            let sessions = payer_pending_burn.sessions();
             let rows = payer_pending_burn.rows;
 
             let payer_balance = self.solana.payer_balance(&payer).await?;
@@ -126,8 +235,19 @@ where
 
             tracing::info!(%total_dcs, %payer, "Burning DC");
             let txn = self.solana.make_burn_transaction(&payer, total_dcs).await?;
-            pending_txns::add_pending_txn(
-                pool,
+            let burn = Burn::new(
+                *txn.get_signature(),
+                Source::PendingTxns,
+                payer.clone(),
+                total_dcs,
+                pending_burns::total_rewardable_bytes(&rows),
+                txn.last_valid_block_height(),
+                rows.iter().map(|row| row.last_timestamp()),
+            );
+
+            let mut db = pool.begin().await?;
+            pending_txns::insert_pending_txn(
+                &mut db,
                 &payer,
                 total_dcs,
                 txn.get_signature(),
@@ -136,17 +256,20 @@ where
             )
             .await
             .context("adding pending txns and moving sessions")?;
+            burn_events::record(&mut db, Event::Submitted, &burn).await?;
+            db.commit().await?;
+
+            // Not sent until it is logged in both stores. If the copy fails,
+            // the pending txn was never sent: its blockhash expires and the
+            // next cycle releases it.
+            burn_events::sync_to_iceberg(pool, &self.burn_events)
+                .await
+                .context("copying submitted burn to iceberg")?;
+
             match self.solana.submit_transaction(&txn).await {
                 Ok(()) => {
-                    handle_transaction_success(
-                        pool,
-                        txn.get_signature(),
-                        payer,
-                        total_dcs,
-                        sessions,
-                        &self.iceberg_writer,
-                    )
-                    .await?;
+                    self.pending_burned(pool, txn.get_signature(), &payer, total_dcs)
+                        .await?;
                 }
                 Err(err) => {
                     // The send failed, but the txn may still land. Wait for
@@ -162,7 +285,7 @@ where
                     );
 
                     // block on confirmation
-                    self.transaction_confirmation_check(pool, err, txn, payer, total_dcs, sessions)
+                    self.transaction_confirmation_check(pool, err, txn, payer, total_dcs)
                         .instrument(span)
                         .await;
                 }
@@ -172,6 +295,29 @@ where
         Ok(())
     }
 
+    /// Work out what the event-log burn would burn, and compare it with what
+    /// the `pending_txns` burn is about to.
+    ///
+    /// Runs while nothing is in flight, so the two read the same sessions.
+    pub async fn compare_with_event_log(
+        &self,
+        pool: &PgPool,
+        floor: DateTime<Utc>,
+    ) -> anyhow::Result<Vec<rollup::Mismatch>> {
+        let event_log = rollup::postgres(pool, floor).await?;
+        let legacy_pending_txn_burns = rollup::legacy_pending_txn_burns(pool, floor).await?;
+        let mismatches = rollup::compare(&event_log, &legacy_pending_txn_burns);
+        for mismatch in &mismatches {
+            tracing::warn!(?mismatch, "event-log burn disagrees with pending_txns burn");
+        }
+        metrics::gauge!("burn_event_log_mismatched_payers").set(mismatches.len() as f64);
+
+        let before_floor = rollup::legacy_pending_txns_rows_before(pool, floor).await?;
+        metrics::gauge!("burn_legacy_pending_txns_rows_before_floor").set(before_floor as f64);
+
+        Ok(mismatches)
+    }
+
     async fn transaction_confirmation_check(
         &self,
         pool: &PgPool,
@@ -179,7 +325,6 @@ where
         txn: S::Transaction,
         payer: PublicKeyBinary,
         total_dcs: u64,
-        sessions: Vec<pending_burns::DataTransferSession>,
     ) {
         tracing::warn!(?err, "starting txn confirmation check");
         // We don't know if the txn actually made it, maybe it did
@@ -193,30 +338,18 @@ where
             }
         };
 
-        if burned {
+        let recorded = if burned {
             tracing::debug!("txn confirmed on chain");
-            let txn_success = handle_transaction_success(
-                pool,
-                signature,
-                payer,
-                total_dcs,
-                sessions,
-                &self.iceberg_writer,
-            )
-            .await;
-            if let Err(err) = txn_success {
-                tracing::error!(?err, "txn succeeded, something else failed");
-            }
-
-            return;
-        }
-
-        tracing::warn!("txn can no longer land, moving its sessions back");
-        match pending_txns::remove_pending_txn_failure(pool, signature).await {
-            Ok(()) => count_settled_burn(&payer, total_dcs, false),
-            // Still pending, so `confirm_pending_txns()` releases and counts it
-            // next burn.
-            Err(err) => tracing::error!(?err, "failed to move sessions back"),
+            self.pending_burned(pool, signature, &payer, total_dcs)
+                .await
+        } else {
+            tracing::warn!("txn can no longer land, moving its sessions back");
+            self.pending_failed(pool, signature, &payer, total_dcs)
+                .await
+        };
+        if let Err(err) = recorded {
+            // Still pending, so `confirm_pending_txns()` records it next burn.
+            tracing::error!(?err, burned, "failed to record settled txn");
         }
     }
 
@@ -259,6 +392,111 @@ where
             "pending txn was written without its expiry, settling against a bound"
         );
         Ok(last_valid_block_height)
+    }
+
+    /// Record a pending txn that landed.
+    ///
+    /// The burned sessions are written first, keyed by signature, then the
+    /// pending txn is removed and the burn logged in one transaction. A crash
+    /// in between leaves the pending txn, and doing it all again writes the
+    /// burned sessions only once.
+    async fn pending_burned(
+        &self,
+        pool: &PgPool,
+        signature: &Signature,
+        payer: &PublicKeyBinary,
+        total_dcs: u64,
+    ) -> anyhow::Result<()> {
+        // A pending txn written by a binary that doesn't log burns has no
+        // event. Nothing about it is logged then.
+        let burn = burn_events::submitted(pool, signature).await?;
+
+        let sessions =
+            pending_txns::get_pending_data_sessions_for_signature(pool, signature).await?;
+        let written = self.write_burned_sessions_for(sessions, signature).await?;
+
+        let mut txn = pool.begin().await?;
+        pending_txns::remove_pending_txn_success(&mut txn, signature).await?;
+        if let Some(burn) = &burn {
+            burn_events::record(&mut txn, Event::Burned, burn).await?;
+        }
+        txn.commit().await?;
+        count_settled_burn(payer, total_dcs, true);
+        count_burned_by_multiplier(&written);
+        burn_events::sync_to_iceberg(pool, &self.burn_events).await?;
+
+        // The payer has no rows left, so 0 is exact. Setting rather than
+        // subtracting the burned amount because that only lands on 0 while the
+        // two figures agree, and `accumulate` counts differently from the burn.
+        pending_burns::set_metric(payer, 0);
+
+        Ok(())
+    }
+
+    /// Record a pending txn that can never land, and put its sessions back.
+    async fn pending_failed(
+        &self,
+        pool: &PgPool,
+        signature: &Signature,
+        payer: &PublicKeyBinary,
+        total_dcs: u64,
+    ) -> anyhow::Result<()> {
+        let burn = burn_events::submitted(pool, signature).await?;
+
+        let mut txn = pool.begin().await?;
+        pending_txns::remove_pending_txn_failure(&mut txn, signature).await?;
+        if let Some(burn) = &burn {
+            burn_events::record(&mut txn, Event::Failed, burn).await?;
+        }
+        txn.commit().await?;
+        count_settled_burn(payer, total_dcs, false);
+        burn_events::sync_to_iceberg(pool, &self.burn_events).await?;
+
+        Ok(())
+    }
+
+    async fn write_burned_sessions(
+        &self,
+        sessions: Vec<pending_burns::DataTransferSession>,
+        burn: &Burn,
+    ) -> anyhow::Result<Vec<ValidDataTransferSession>> {
+        self.write_burned_sessions_for(sessions, &burn.signature)
+            .await
+    }
+
+    /// Write a burn's sessions to `burned_sessions`, and return them as
+    /// written.
+    ///
+    /// The write is keyed by signature, so writing the same burn again is a
+    /// no-op.
+    async fn write_burned_sessions_for(
+        &self,
+        sessions: Vec<pending_burns::DataTransferSession>,
+        signature: &Signature,
+    ) -> anyhow::Result<Vec<ValidDataTransferSession>> {
+        // Fallible: a session whose multiplier cannot be applied has no
+        // price, and a burned record without one would be a lie about what was
+        // charged. This runs after the burn has settled, so it cannot prevent
+        // the spend. It surfaces as a write failure, and the burn stays
+        // unrecorded until it succeeds.
+        let sessions = sessions
+            .into_iter()
+            .map(ValidDataTransferSession::try_from)
+            .collect::<anyhow::Result<Vec<_>>>()?;
+
+        let iceberg_sessions = sessions
+            .iter()
+            .cloned()
+            .map(|session| IcebergBurnedDataTransferSession {
+                signature: Some(signature.to_string()),
+                ..IcebergBurnedDataTransferSession::from(session)
+            })
+            .collect::<Vec<_>>();
+        self.burned_sessions
+            .write_idempotent(&format!("burned:{signature}"), iceberg_sessions)
+            .await?;
+
+        Ok(sessions)
     }
 
     /// Wait for the chain to settle a burn, and return whether it spent the DC.
@@ -356,37 +594,15 @@ where
     }
 }
 
-async fn handle_transaction_success(
-    pool: &PgPool,
-    signature: &Signature,
-    payer: PublicKeyBinary,
-    total_dcs: u64,
-    sessions: Vec<pending_burns::DataTransferSession>,
-    iceberg_writer: &BurnedDataTransferWriter,
-) -> Result<(), anyhow::Error> {
-    // Delete from the data transfer session and write out to Iceberg
-    pending_burns::delete_for_payer(pool, &payer).await?;
-    pending_txns::remove_pending_txn_success(pool, signature).await?;
-    count_settled_burn(&payer, total_dcs, true);
-    // The payer has no rows left, so 0 is exact. Setting rather than
-    // subtracting the burned amount because that only lands on 0 while the two
-    // figures agree, and `accumulate` counts differently from the burn.
-    pending_burns::set_metric(&payer, 0);
-
-    let written = write_burned_data_transfer_sessions(sessions, iceberg_writer).await?;
-    count_burned_by_multiplier(&written);
-
-    Ok(())
-}
-
 /// Count a settled burn's DC in `burned`, as `success` true or false.
 ///
-/// Called right after the burn's pending txn is removed, and only once that
-/// removal has committed. Burns are settled one at a time, and a removed
-/// pending txn is never read again, so each burn is counted exactly once: on
-/// whichever path settles it, however many times settling it was retried
-/// first. A burn whose settling gives up stays pending and is counted when
-/// `confirm_pending_txns` settles it.
+/// Called right after a burn's outcome commits: for a burn from
+/// `pending_txns`, the removal of its pending txn; for one from the event log,
+/// its Burned or Failed event. Each happens once per burn and nothing is
+/// counted before it, so each burn is counted exactly once: on whichever path
+/// settles it, however many times settling it was retried first. A burn whose
+/// settling gives up is left as it was and counted when a later cycle settles
+/// it.
 fn count_settled_burn(payer: &PublicKeyBinary, total_dcs: u64, burned: bool) {
     metrics::counter!(
         "burned",
@@ -404,11 +620,10 @@ fn count_settled_burn(payer: &PublicKeyBinary, total_dcs: u64, burned: bool) {
 /// summing it back up gives `burned{success="true"}` again, and grouping by
 /// multiplier shows how much of the burn is coming from ticketed hotspots.
 ///
-/// Called next to [`count_settled_burn`], once the burn's sessions are
-/// written, so a burn is counted here once, and only if its sessions were
-/// recorded. The two totals differ only by burns whose sessions failed to
-/// write. The multiplier is normalized, so `1.5` and `1.50` are one series
-/// rather than two.
+/// Called next to [`count_settled_burn`], with the sessions that were written
+/// before the outcome committed, so the two count the same burns. The
+/// multiplier is normalized, so `1.5` and `1.50` are one series rather than
+/// two.
 fn count_burned_by_multiplier(sessions: &[ValidDataTransferSession]) {
     for session in sessions {
         metrics::counter!(
@@ -418,32 +633,4 @@ fn count_burned_by_multiplier(sessions: &[ValidDataTransferSession]) {
         )
         .increment(session.num_dcs);
     }
-}
-
-/// Write a burn's sessions to Iceberg, and return them as written.
-async fn write_burned_data_transfer_sessions(
-    sessions: Vec<pending_burns::DataTransferSession>,
-    iceberg_sink: &BurnedDataTransferWriter,
-) -> anyhow::Result<Vec<ValidDataTransferSession>> {
-    // Fallible now: a session whose multiplier cannot be applied has no price,
-    // and a burned record without one would be a lie about what was charged.
-    // This runs after the burn has settled, so it cannot prevent the spend — it
-    // surfaces as a write failure, which is the pre-existing behaviour for any
-    // failure on this path.
-    let sessions = sessions
-        .into_iter()
-        .map(ValidDataTransferSession::try_from)
-        .collect::<anyhow::Result<Vec<_>>>()?;
-
-    let iceberg_sessions = sessions
-        .iter()
-        .cloned()
-        .map(IcebergBurnedDataTransferSession::from)
-        .collect::<Vec<_>>();
-
-    // NOTE: Burned Sessions are not tied to a file like regular data
-    // transfer sessions. Do we want to use transaction semantics here?
-    iceberg_sink.write(iceberg_sessions).await?;
-
-    Ok(sessions)
 }

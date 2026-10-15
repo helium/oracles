@@ -35,6 +35,11 @@ pub struct IcebergBurnedDataTransferSession {
     pub last_timestamp: DateTime<FixedOffset>,
     /// Timestamp of when the burn transaction was confirmed
     pub burn_timestamp: DateTime<FixedOffset>,
+    /// The burn transaction these sessions were paid for in.
+    ///
+    /// `None` on rows written before burns were logged by signature. The column
+    /// is added to the live table by hand, like `multiplier`.
+    pub signature: Option<String>,
 }
 
 pub fn table_definition() -> helium_iceberg::Result<TableDefinition> {
@@ -52,6 +57,7 @@ pub fn table_definition() -> helium_iceberg::Result<TableDefinition> {
             FieldDefinition::required_timestamptz("first_timestamp"),
             FieldDefinition::required_timestamptz("last_timestamp"),
             FieldDefinition::required_timestamptz("burn_timestamp"),
+            FieldDefinition::optional_string("signature"),
         ])
         .with_partition(PartitionDefinition::day(
             "burn_timestamp",
@@ -89,6 +95,7 @@ impl From<ValidDataTransferSession> for IcebergBurnedDataTransferSession {
             first_timestamp: value.first_timestamp.into(),
             last_timestamp: value.last_timestamp.into(),
             burn_timestamp: value.burn_timestamp.into(),
+            signature: None,
         }
     }
 }
