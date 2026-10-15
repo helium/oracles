@@ -293,10 +293,8 @@ impl Cmd {
         let burned_session_writer = writers.burned_session;
         let multiplier_ticket_writer = writers.multiplier_ticket;
 
-        // Burning has moved off Postgres for good. Copy over anything an
-        // earlier binary logged there and didn't copy, then mark the log so
-        // that binary refuses to burn from Postgres after a rollback.
-        burn_events::copy_postgres_burn_events_to_iceberg(&pool, &writers.burn_event).await?;
+        // Burning has moved off Postgres for good. The mark makes binaries
+        // that can still burn from Postgres refuse to, after a rollback.
         burn_events::mark_postgres_retired(&writers.burn_event).await?;
 
         let burner = Burner::new(

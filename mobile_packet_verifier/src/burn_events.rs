@@ -8,9 +8,6 @@
 //!
 //! Each event is written keyed `{event}:{signature}`, so writing one again is
 //! a no-op. A burn is never sent until its `submitted` event is written.
-//!
-//! Earlier binaries wrote the log to Postgres first and copied it here.
-//! [`copy_postgres_burn_events_to_iceberg`] copies whatever they left uncopied, once, at startup.
 
 use std::fmt;
 
@@ -18,7 +15,6 @@ use anyhow::Context;
 use chrono::{DateTime, Utc};
 use helium_crypto::PublicKeyBinary;
 use solana::Signature;
-use sqlx::{postgres::PgRow, FromRow, PgPool, Row};
 
 use crate::{
     iceberg::{BurnEventWriter, IcebergBurnEvent},
@@ -138,35 +134,6 @@ impl fmt::Display for Burn {
     }
 }
 
-impl FromRow<'_, PgRow> for Burn {
-    fn from_row(row: &PgRow) -> sqlx::Result<Self> {
-        let decode = |index: &str, err: Box<dyn std::error::Error + Send + Sync>| {
-            sqlx::Error::ColumnDecode {
-                index: index.to_string(),
-                source: err,
-            }
-        };
-
-        Ok(Self {
-            signature: row
-                .try_get::<String, _>("signature")?
-                .parse()
-                .map_err(|err| decode("signature", Box::new(err)))?,
-            source: Source::parse(&row.try_get::<String, _>("source")?)
-                .map_err(|err| decode("source", err.into()))?,
-            payer: row.try_get("payer")?,
-            dc_amount: row.try_get::<i64, _>("dc_amount")? as u64,
-            rewardable_bytes: row.try_get::<i64, _>("rewardable_bytes")? as u64,
-            last_valid_block_height: row.try_get::<i64, _>("last_valid_block_height")? as u64,
-            file_ts: row
-                .try_get::<Vec<i64>, _>("file_ts")?
-                .into_iter()
-                .map(|ms| ms as u64)
-                .collect(),
-        })
-    }
-}
-
 /// Record `event` for `burn`.
 ///
 /// Recording the same event twice is a no-op, so a retried step can record
@@ -236,62 +203,4 @@ async fn write(
         .write_idempotent(&format!("{event}:{}", burn.signature), vec![row])
         .await
         .with_context(|| format!("writing {event} event for burn {burn}"))
-}
-
-/// Copy to Iceberg the events earlier binaries wrote to Postgres and had not
-/// copied yet, keeping when each happened.
-///
-/// Those binaries burned with pending txns too. One left behind can only be
-/// settled by them, so this refuses to go on: roll back, let it settle, and
-/// deploy again.
-///
-/// Once the binary after this one has dropped those tables, there is nothing
-/// left to copy, and this does nothing. That is what lets it be rolled back to.
-pub async fn copy_postgres_burn_events_to_iceberg(
-    pool: &PgPool,
-    writer: &BurnEventWriter,
-) -> anyhow::Result<()> {
-    let tables_left: bool = sqlx::query_scalar(
-        "SELECT to_regclass('pending_txns') IS NOT NULL AND to_regclass('burn_events') IS NOT NULL",
-    )
-    .fetch_one(pool)
-    .await?;
-    if !tables_left {
-        return Ok(());
-    }
-
-    let pending_txns: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pending_txns")
-        .fetch_one(pool)
-        .await?;
-    anyhow::ensure!(
-        pending_txns == 0,
-        "{pending_txns} pending txns are left from an earlier binary; roll back to settle them"
-    );
-
-    let unsynced: Vec<(String, Burn, DateTime<Utc>)> =
-        sqlx::query("SELECT * FROM burn_events WHERE NOT iceberg_synced ORDER BY at, event")
-            .fetch_all(pool)
-            .await?
-            .iter()
-            .map(|row| -> sqlx::Result<_> {
-                Ok((
-                    row.try_get("event")?,
-                    Burn::from_row(row)?,
-                    row.try_get("at")?,
-                ))
-            })
-            .collect::<sqlx::Result<_>>()?;
-
-    for (event, burn, at) in unsynced {
-        write(writer, &event, &burn, at).await?;
-        sqlx::query(
-            "UPDATE burn_events SET iceberg_synced = TRUE WHERE event = $1 AND signature = $2",
-        )
-        .bind(&event)
-        .bind(burn.signature.to_string())
-        .execute(pool)
-        .await?;
-    }
-
-    Ok(())
 }

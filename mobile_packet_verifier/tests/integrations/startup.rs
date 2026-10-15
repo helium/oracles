@@ -231,103 +231,29 @@ async fn floor_check_requires_a_trino_catalog() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// What an earlier binary left in Postgres: a burn it logged there and had not
-/// copied to Iceberg yet.
+/// The burn tables are gone, and the other tables are not.
 #[sqlx::test]
-async fn startup_copies_burns_an_earlier_binary_left_in_postgres(
-    pool: PgPool,
-) -> anyhow::Result<()> {
-    use mobile_packet_verifier::{burn_events, iceberg::burn_event};
+async fn migrations_drop_the_burn_tables(pool: PgPool) -> anyhow::Result<()> {
+    async fn exists(pool: &PgPool, table: &str) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+            .bind(table)
+            .fetch_one(pool)
+            .await?)
+    }
 
-    let harness = common::setup_iceberg().await?;
-    let writers = common::burn_writers(&harness).await?;
-    let at = chrono::DateTime::from_timestamp_millis(1_700_000_000_000).unwrap();
-    sqlx::query(
-        r#"
-        INSERT INTO burn_events
-            (event, signature, source, payer, dc_amount, rewardable_bytes,
-             last_valid_block_height, file_ts, at)
-        VALUES ('submitted', $1, 'event_log', $2, 7, 7000000, 100, ARRAY[1699999999000], $3)
-        "#,
-    )
-    .bind(solana::Signature::new_unique().to_string())
-    .bind(helium_crypto::PublicKeyBinary::from(vec![0]).to_string())
-    .bind(at)
-    .execute(&pool)
-    .await?;
-
-    burn_events::copy_postgres_burn_events_to_iceberg(&pool, &writers.burn_events).await?;
-    burn_events::copy_postgres_burn_events_to_iceberg(&pool, &writers.burn_events).await?;
-    burn_events::mark_postgres_retired(&writers.burn_events).await?;
-
-    let copied = burn_event::get_all(harness.trino()).await?;
-    let submitted: Vec<_> = copied.iter().filter(|e| e.event == "submitted").collect();
-    assert_eq!(submitted.len(), 1, "copied once");
-    assert_eq!(submitted[0].at, at);
-    assert_eq!(submitted[0].rewardable_bytes, 7_000_000);
-    assert_eq!(submitted[0].file_ts, vec![1_699_999_999_000]);
-
-    let reader = common::iceberg_reader(&harness).await?;
-    assert_eq!(
-        reader.unresolved().await?.len(),
-        1,
-        "settled from iceberg now"
-    );
-    assert!(
-        copied
-            .iter()
-            .any(|e| e.event == burn_events::POSTGRES_RETIRED),
-        "postgres marked retired"
-    );
-
-    Ok(())
-}
-
-#[sqlx::test]
-async fn startup_refuses_pending_txns_left_by_an_earlier_binary(
-    pool: PgPool,
-) -> anyhow::Result<()> {
-    use mobile_packet_verifier::burn_events;
-
-    let harness = common::setup_iceberg().await?;
-    sqlx::query(
-        r#"
-        INSERT INTO pending_txns (signature, payer, amount, time_of_submission)
-        VALUES ($1, $2, 1, now())
-        "#,
-    )
-    .bind(solana::Signature::new_unique().to_string())
-    .bind(helium_crypto::PublicKeyBinary::from(vec![0]).to_string())
-    .execute(&pool)
-    .await?;
-
-    let err = burn_events::copy_postgres_burn_events_to_iceberg(
-        &pool,
-        &common::burn_writers(&harness).await?.burn_events,
-    )
-    .await
-    .unwrap_err();
-    assert!(err.to_string().contains("pending txns are left"), "{err:#}");
-
-    Ok(())
-}
-
-/// The next binary drops the Postgres burn tables. Rolled back to this one,
-/// startup must still run.
-#[sqlx::test]
-async fn startup_runs_once_the_burn_tables_are_dropped(pool: PgPool) -> anyhow::Result<()> {
-    use mobile_packet_verifier::burn_events;
-
-    let harness = common::setup_iceberg().await?;
-    sqlx::query("DROP TABLE pending_txns, burn_events")
-        .execute(&pool)
-        .await?;
-
-    burn_events::copy_postgres_burn_events_to_iceberg(
-        &pool,
-        &common::burn_writers(&harness).await?.burn_events,
-    )
-    .await?;
+    for dropped in [
+        "data_transfer_sessions",
+        "pending_data_transfer_sessions",
+        "pending_txns",
+        "data_transfer_multipliers",
+        "burn_events",
+        "sessions",
+    ] {
+        assert!(!exists(&pool, dropped).await?, "{dropped} is dropped");
+    }
+    for kept in ["files_processed", "event_ids", "hotspot_bans"] {
+        assert!(exists(&pool, kept).await?, "{kept} is kept");
+    }
 
     Ok(())
 }
