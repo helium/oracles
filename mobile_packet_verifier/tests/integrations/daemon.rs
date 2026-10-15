@@ -9,12 +9,13 @@ use file_store_oracles::{
     FileType,
 };
 use helium_crypto::PublicKeyBinary;
+use helium_iceberg::IcebergTestHarness;
 use helium_proto::services::poc_mobile::{
     CarrierIdV2, DataTransferRadioAccessTechnology, DataTransferSessionIngestReportV1,
 };
 use mobile_packet_verifier::{
     daemon::{Daemon, IngestReports},
-    iceberg, pending_burns,
+    iceberg,
     routing::RoutingKeys,
 };
 use solana::{self, burn::TestSolanaClientMap};
@@ -26,7 +27,9 @@ use crate::{
     daemon::trigger::TriggerExt,
 };
 
-const TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+// A burn cycle reads the burn event log and the sessions through Trino, which
+// is shared with every other test running in parallel.
+const TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Burn period much longer than the test timeout — ensures burn never fires during tests.
 const NO_BURN: std::time::Duration = std::time::Duration::from_secs(3600);
 
@@ -95,10 +98,10 @@ fn make_ban_report(
 }
 
 async fn save_data_transfer_sessions(
-    pool: &PgPool,
+    harness: &IcebergTestHarness,
     sessions: &[(&PublicKeyBinary, &PublicKeyBinary, u64)],
 ) -> anyhow::Result<()> {
-    common::seed_sessions(pool, sessions).await?;
+    common::seed_sessions(harness, sessions).await?;
     Ok(())
 }
 
@@ -107,14 +110,12 @@ async fn save_data_transfer_sessions(
 ///   - one ingest report → pending burn in DB
 ///   - Iceberg session record
 ///
-/// Shutdown is driven by polling pending_burns rather than a fixed sleep or
+/// Shutdown is driven by polling for the daemon's events rather than a fixed sleep or
 /// idle_timeout.  idle_timeout on the reports poller is intentionally omitted —
 /// in production, idle_timeout is treated as a failure and should not be used as
 /// a test exit mechanism.
 #[sqlx::test]
 async fn daemon_processes_ingest_reports(pool: PgPool) -> anyhow::Result<()> {
-    pending_burns::initialize(&pool).await?;
-
     let harness = common::setup_iceberg().await?;
     let session_writer = harness
         .get_table_writer(iceberg::session::TABLE_NAME)
@@ -122,7 +123,6 @@ async fn daemon_processes_ingest_reports(pool: PgPool) -> anyhow::Result<()> {
     let invalid_session_writer = harness
         .get_table_writer(iceberg::invalid_session::TABLE_NAME)
         .await?;
-    let burned_writer = common::burn_writers(&harness).await?;
 
     let awsl = AwsLocal::new().await;
     awsl.create_bucket().await?;
@@ -171,14 +171,14 @@ async fn daemon_processes_ingest_reports(pool: PgPool) -> anyhow::Result<()> {
     );
 
     let burner = common::burner(
+        &harness,
         TestSolanaClientMap::default(),
         0,
         std::time::Duration::default(),
-        burned_writer,
-    );
+    )
+    .await?;
 
     let daemon = Daemon::new(
-        pool.clone(),
         NO_BURN,
         NO_BURN,
         NO_BURN, // initial_burn_delay — burn never fires in this test
@@ -207,7 +207,7 @@ async fn daemon_processes_ingest_reports(pool: PgPool) -> anyhow::Result<()> {
         .await
         .map_err(|err| anyhow::anyhow!("daemon failed {err:?}"))??;
 
-    let burns = pending_burns::get_all(&pool).await?;
+    let burns = common::burnable(&harness).await?;
     assert_eq!(burns.len(), 1, "expected 1 pending burn from ingest");
 
     let rows = iceberg::session::get_all(harness.trino()).await?;
@@ -227,8 +227,6 @@ async fn daemon_processes_ingest_reports(pool: PgPool) -> anyhow::Result<()> {
 /// Shutdown is driven by polling for the Iceberg burned_session row.
 #[sqlx::test]
 async fn daemon_burns_sessions(pool: PgPool) -> anyhow::Result<()> {
-    pending_burns::initialize(&pool).await?;
-
     let harness = common::setup_iceberg().await?;
     let session_writer = harness
         .get_table_writer(iceberg::session::TABLE_NAME)
@@ -236,14 +234,13 @@ async fn daemon_burns_sessions(pool: PgPool) -> anyhow::Result<()> {
     let invalid_session_writer = harness
         .get_table_writer(iceberg::invalid_session::TABLE_NAME)
         .await?;
-    let burned_writer = common::burn_writers(&harness).await?;
 
     // Seed a pending burn directly (bypass the ingest path).
     let payer = PublicKeyBinary::from(vec![1]);
     let pubkey = PublicKeyBinary::from(vec![2]);
-    save_data_transfer_sessions(&pool, &[(&payer, &pubkey, 1_000)]).await?;
+    save_data_transfer_sessions(&harness, &[(&payer, &pubkey, 1_000)]).await?;
 
-    let burns_before = pending_burns::get_all(&pool).await?;
+    let burns_before = common::burnable(&harness).await?;
     assert_eq!(
         burns_before.len(),
         1,
@@ -253,7 +250,7 @@ async fn daemon_burns_sessions(pool: PgPool) -> anyhow::Result<()> {
     // Burner with TestSolanaClientMap configured with sufficient payer balance.
     let solana = TestSolanaClientMap::default();
     solana.insert(&payer, 1_000_000_000).await;
-    let burner = common::burner(solana, 0, std::time::Duration::default(), burned_writer);
+    let burner = common::burner(&harness, solana, 0, std::time::Duration::default()).await?;
 
     // Keep reports channel sender alive so the daemon's ingest arm just blocks.
     let (_reports_tx, reports_rx) = tokio::sync::mpsc::channel(1);
@@ -274,7 +271,6 @@ async fn daemon_burns_sessions(pool: PgPool) -> anyhow::Result<()> {
     );
 
     let daemon = Daemon::new(
-        pool.clone(),
         std::time::Duration::from_millis(100), // burn_period (short)
         std::time::Duration::from_millis(100), // min_burn_period
         std::time::Duration::from_millis(100), // initial_burn_delay — fires in ~100ms
@@ -308,7 +304,7 @@ async fn daemon_burns_sessions(pool: PgPool) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("job panicked: {e}"))??;
 
     assert!(
-        pending_burns::get_all(&pool).await?.is_empty(),
+        common::burnable(&harness).await?.is_empty(),
         "pending burns should be consumed by the burn"
     );
 
@@ -331,8 +327,6 @@ async fn daemon_burns_sessions(pool: PgPool) -> anyhow::Result<()> {
 /// Shutdown is triggered once both Iceberg outputs are present.
 #[sqlx::test]
 async fn daemon_full_flow(pool: PgPool) -> anyhow::Result<()> {
-    pending_burns::initialize(&pool).await?;
-
     let harness = common::setup_iceberg().await?;
     let session_writer = harness
         .get_table_writer(iceberg::session::TABLE_NAME)
@@ -340,7 +334,6 @@ async fn daemon_full_flow(pool: PgPool) -> anyhow::Result<()> {
     let invalid_session_writer = harness
         .get_table_writer(iceberg::invalid_session::TABLE_NAME)
         .await?;
-    let burned_writer = common::burn_writers(&harness).await?;
 
     let awsl = AwsLocal::new().await;
     awsl.create_bucket().await?;
@@ -384,11 +377,12 @@ async fn daemon_full_flow(pool: PgPool) -> anyhow::Result<()> {
 
     // Solana mock configured with sufficient payer balance.
     let burner = common::burner(
+        &harness,
         TestSolanaClientMap::with(&[(&payer, 1_000_000_000)]).await,
         0,
         std::time::Duration::default(),
-        burned_writer,
-    );
+    )
+    .await?;
 
     let (reports, reports_server) = file_source::Continuous::prost_source()
         .state(pool.clone())
@@ -423,7 +417,6 @@ async fn daemon_full_flow(pool: PgPool) -> anyhow::Result<()> {
     );
 
     let daemon = Daemon::new(
-        pool.clone(),
         std::time::Duration::from_millis(100), // burn_period
         std::time::Duration::from_millis(100), // min_burn_period
         // initial_burn_delay: long enough for ingest to complete first so the
@@ -463,7 +456,7 @@ async fn daemon_full_flow(pool: PgPool) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("job panicked: {e}"))??;
 
     assert!(
-        pending_burns::get_all(&pool).await?.is_empty(),
+        common::burnable(&harness).await?.is_empty(),
         "burn should have consumed all pending burns"
     );
 

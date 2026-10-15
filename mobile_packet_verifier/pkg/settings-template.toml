@@ -26,19 +26,12 @@ enable_solana_integration = "false"
 # Comma separated list of b58 keys (required)
 routing_keys = ""
 
-# The first ingest file timestamp from which every session is in the Postgres
-# `sessions` table and every burn is in the burn event log. Set it an hour
-# after the first deploy that logs burns, and again after any rollback past
-# that deploy. Burns are worked out from the event log, so until it is set
-# nothing is burned. Startup refuses a floor earlier than rows written without
-# file_ts, which only a binary from before session keys writes. It reads
-# data_transfer.sessions through [trino] catalog to check.
+# The first ingest file timestamp from which every burn is in the burn event
+# log. Nothing before it is burned, and until it is set nothing is burned at
+# all. Keep it at the value the deploys before this one used. Startup refuses a
+# floor earlier than rows written without file_ts, which only a binary from
+# before session keys writes.
 # burn_events_floor = "2026-10-20T00:00:00Z"
-
-# Where the burn reads what is left to burn and which burns are unresolved:
-# "postgres" or "iceberg". Both stores are written either way, so this can be
-# flipped back and forth. Default: postgres
-# burn_source = "postgres"
 
 # How often the in-memory snapshot of known gateways is refreshed from Trino.
 # Default: 1 hour

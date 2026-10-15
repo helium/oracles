@@ -16,7 +16,7 @@ use crate::{
     iceberg::{
         invalid_session::IcebergInvalidDataTransferSession, session::IcebergDataTransferSession,
     },
-    pending_burns::{self, DataTransferSession},
+    pending_burns,
     routing::RoutingKeys,
 };
 
@@ -24,7 +24,6 @@ use crate::{
 pub struct AccumulatedSessions {
     pub iceberg_sessions: Vec<IcebergDataTransferSession>,
     pub invalid_iceberg_sessions: Vec<IcebergInvalidDataTransferSession>,
-    pub db_sessions: Vec<DataTransferSession>,
 }
 
 pub async fn accumulate_sessions(
@@ -104,9 +103,6 @@ pub async fn accumulate_sessions(
         }
 
         metrics.add_report(&report);
-        result
-            .db_sessions
-            .push(report.to_data_transfer_session(curr_file_ts));
     }
 
     metrics.flush();
@@ -115,8 +111,6 @@ pub async fn accumulate_sessions(
 }
 
 trait DataTransferIngestReportExt {
-    fn to_data_transfer_session(&self, file_ts: DateTime<Utc>) -> DataTransferSession;
-
     fn to_iceberg_session(
         &self,
         file_ts: DateTime<Utc>,
@@ -145,10 +139,6 @@ trait DataTransferIngestReportExt {
 }
 
 impl DataTransferIngestReportExt for DataTransferSessionIngestReport {
-    fn to_data_transfer_session(&self, file_ts: DateTime<Utc>) -> DataTransferSession {
-        DataTransferSession::from_req(&self.report, file_ts)
-    }
-
     fn to_iceberg_session(
         &self,
         file_ts: DateTime<Utc>,

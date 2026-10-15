@@ -28,15 +28,10 @@ use crate::{
     iceberg::{IcebergMultiplierTicket, MultiplierTicketWriter},
 };
 
-use super::{
-    db::{self, GrantedMultiplier},
-    TicketSigners,
-};
+use super::TicketSigners;
 
 pub struct TicketIngestor {
-    /// Holds both the file poller's bookkeeping and the granted multipliers.
-    /// They are written in one transaction, so a file is never marked processed
-    /// without its grants.
+    /// Holds the file poller's bookkeeping.
     pool: PgPool,
     report_rx: Receiver<FileInfoStream<DataTransferMultiplierTicketReport>>,
     signers: TicketSigners,
@@ -90,13 +85,11 @@ impl TicketIngestor {
         let file = file_info_stream.file_info.key.clone();
         tracing::info!(%file, "processing data transfer multiplier tickets");
 
-        // One transaction covers both "this file was processed" and the grants
-        // it produced, so a crash cannot leave the first without the second.
+        // The file is recorded as processed only once its history is written.
         let mut txn = self.pool.begin().await?;
         let mut stream = file_info_stream.into_stream(&mut txn).await?;
 
         let mut history = Vec::new();
-        let mut granted = Vec::new();
 
         while let Some(report) = stream.next().await {
             let verified = self.verify(report).await?;
@@ -104,13 +97,7 @@ impl TicketIngestor {
             // Refusals get a history row too. A multiplier the column cannot
             // hold is stored as NULL, and the status says why.
             history.push(IcebergMultiplierTicket::from(&verified));
-
-            if let Some(grant) = granted_multiplier(&verified) {
-                granted.push(grant);
-            }
         }
-
-        db::save(&mut txn, &granted).await?;
 
         // Keyed on the file, so reprocessing one cannot duplicate its rows.
         self.history_writer.write_idempotent(&file, history).await?;
@@ -143,39 +130,6 @@ impl TicketIngestor {
         }
 
         Ok(verified)
-    }
-}
-
-/// The grant a verified ticket makes, or `None` if it makes none.
-///
-/// Only tickets that passed [`ticket_status`] grant anything. That check is what
-/// proves the multiplier is present and in range, so this is the one place the
-/// `Option` is unwrapped without looking again.
-///
-/// A valid ticket whose multiplier will not convert is dropped rather than
-/// guessed at. That needs `ticket_status` and `DataTransferMultiplier` to
-/// disagree, which they should not, so it is logged as an error.
-pub fn granted_multiplier(
-    verified: &VerifiedDataTransferMultiplierTicketReport,
-) -> Option<GrantedMultiplier> {
-    if !verified.is_valid() {
-        return None;
-    }
-
-    let ticket = &verified.report.report;
-    match ticket.multiplier.map(DataTransferMultiplier::new) {
-        Some(Ok(multiplier)) => Some(GrantedMultiplier {
-            hotspot_pubkey: ticket.hotspot_pubkey.clone(),
-            multiplier,
-            effective_timestamp: ticket.timestamp,
-        }),
-        _ => {
-            tracing::error!(
-                hotspot_pubkey = %ticket.hotspot_pubkey,
-                "ticket passed verification but its multiplier will not convert"
-            );
-            None
-        }
     }
 }
 

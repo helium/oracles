@@ -1,4 +1,4 @@
-//! The burn event log.
+//! The burn event log, `data_transfer.burn_events` in Iceberg.
 //!
 //! Every burn transaction gets a `submitted` event before it is sent, then a
 //! `burned` or `failed` event once the chain settles it. The `submitted` event
@@ -6,11 +6,11 @@
 //! says which sessions are claimed: those in a burn that landed or is still
 //! in flight.
 //!
-//! Events are written to Postgres first, inside the same transaction as the
-//! burn state they describe, and then copied to Iceberg's
-//! `data_transfer.burn_events`. A row stays marked unsynced until its copy
-//! lands, so a failed copy is retried by the next [`sync_to_iceberg`]. A burn is
-//! never sent until its `submitted` event is in both stores.
+//! Each event is written keyed `{event}:{signature}`, so writing one again is
+//! a no-op. A burn is never sent until its `submitted` event is written.
+//!
+//! Earlier binaries wrote the log to Postgres first and copied it here.
+//! [`copy_postgres_burn_events_to_iceberg`] copies whatever they left uncopied, once, at startup.
 
 use std::fmt;
 
@@ -18,9 +18,12 @@ use anyhow::Context;
 use chrono::{DateTime, Utc};
 use helium_crypto::PublicKeyBinary;
 use solana::Signature;
-use sqlx::{postgres::PgRow, FromRow, PgPool, Postgres, Row, Transaction};
+use sqlx::{postgres::PgRow, FromRow, PgPool, Row};
 
-use crate::iceberg::{BurnEventWriter, IcebergBurnEvent};
+use crate::{
+    iceberg::{BurnEventWriter, IcebergBurnEvent},
+    rollup,
+};
 
 /// The event that marks Postgres as retired: burning has moved off Postgres
 /// for good, and Postgres is no longer kept up to date to burn from.
@@ -170,7 +173,8 @@ impl FromRow<'_, PgRow> for Burn {
 /// it again. A burn that already has the opposite outcome is an error: a
 /// signature cannot both land and fail.
 pub async fn record(
-    txn: &mut Transaction<'_, Postgres>,
+    writer: &BurnEventWriter,
+    burn_events_log: &rollup::IcebergBurnReader,
     event: Event,
     burn: &Burn,
 ) -> anyhow::Result<()> {
@@ -180,114 +184,106 @@ pub async fn record(
         Event::Failed => Some(Event::Burned),
     };
     if let Some(opposite) = opposite {
-        let conflicting: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM burn_events WHERE event = $1 AND signature = $2)",
-        )
-        .bind(opposite.as_str())
-        .bind(burn.signature.to_string())
-        .fetch_one(&mut **txn)
-        .await?;
         anyhow::ensure!(
-            !conflicting,
+            !burn_events_log.has_event(opposite, &burn.signature).await?,
             "burn {burn} is already {}, cannot record it {}",
             opposite.as_str(),
             event.as_str()
         );
     }
 
-    sqlx::query(
-        r#"
-        INSERT INTO burn_events
-            (event, signature, source, payer, dc_amount, rewardable_bytes,
-             last_valid_block_height, file_ts, at)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-        ON CONFLICT (event, signature) DO NOTHING
-        "#,
-    )
-    .bind(event.as_str())
-    .bind(burn.signature.to_string())
-    .bind(burn.source.as_str())
-    .bind(&burn.payer)
-    .bind(burn.dc_amount as i64)
-    .bind(burn.rewardable_bytes as i64)
-    .bind(burn.last_valid_block_height as i64)
-    .bind(burn.file_ts.iter().map(|&ms| ms as i64).collect::<Vec<_>>())
-    .bind(Utc::now())
-    .execute(&mut **txn)
-    .await?;
-
-    Ok(())
+    write(writer, event.as_str(), burn, Utc::now()).await
 }
 
-/// The `submitted` event for `signature`, if there is one.
-pub async fn submitted(pool: &PgPool, signature: &Signature) -> anyhow::Result<Option<Burn>> {
-    Ok(
-        sqlx::query_as("SELECT * FROM burn_events WHERE event = 'submitted' AND signature = $1")
-            .bind(signature.to_string())
-            .fetch_optional(pool)
-            .await?,
-    )
+/// Mark Postgres retired in the log: burning has moved off it for good.
+/// Binaries that can still burn from Postgres refuse to once they see this.
+pub async fn mark_postgres_retired(writer: &BurnEventWriter) -> anyhow::Result<()> {
+    let marker = IcebergBurnEvent {
+        event: POSTGRES_RETIRED.to_string(),
+        signature: POSTGRES_RETIRED.to_string(),
+        source: Source::EventLog.as_str().to_string(),
+        payer: String::new(),
+        dc_amount: 0,
+        rewardable_bytes: 0,
+        last_valid_block_height: 0,
+        file_ts: vec![],
+        at: Utc::now().into(),
+    };
+    writer
+        .write_idempotent(POSTGRES_RETIRED, vec![marker])
+        .await
+        .context("marking postgres retired in the burn event log")
 }
 
-/// Burns that were submitted and have no outcome yet.
-pub async fn unresolved(pool: &PgPool) -> anyhow::Result<Vec<Burn>> {
-    Ok(sqlx::query_as(
-        r#"
-        SELECT * FROM burn_events submitted
-        WHERE submitted.event = 'submitted'
-          AND NOT EXISTS (
-              SELECT 1 FROM burn_events outcome
-              WHERE outcome.signature = submitted.signature
-                AND outcome.event IN ('burned', 'failed')
-          )
-        ORDER BY submitted.at
-        "#,
-    )
-    .fetch_all(pool)
-    .await?)
+async fn write(
+    writer: &BurnEventWriter,
+    event: &str,
+    burn: &Burn,
+    at: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    let row = IcebergBurnEvent {
+        event: event.to_string(),
+        signature: burn.signature.to_string(),
+        source: burn.source.as_str().to_string(),
+        payer: burn.payer.to_string(),
+        dc_amount: burn.dc_amount,
+        rewardable_bytes: burn.rewardable_bytes,
+        last_valid_block_height: burn.last_valid_block_height,
+        file_ts: burn.file_ts.clone(),
+        at: at.into(),
+    };
+    writer
+        .write_idempotent(&format!("{event}:{}", burn.signature), vec![row])
+        .await
+        .with_context(|| format!("writing {event} event for burn {burn}"))
 }
 
-/// Copy every event not yet in Iceberg there, oldest first.
+/// Copy to Iceberg the events earlier binaries wrote to Postgres and had not
+/// copied yet, keeping when each happened.
 ///
-/// Each copy is keyed `{event}:{signature}`, so one that landed before its row
-/// was marked synced is skipped rather than written twice.
-pub async fn sync_to_iceberg(pool: &PgPool, writer: &BurnEventWriter) -> anyhow::Result<()> {
-    let unsynced: Vec<(String, Burn, DateTime<Utc>)> = sqlx::query(
-        r#"
-        SELECT * FROM burn_events
-        WHERE NOT iceberg_synced
-        ORDER BY at, event
-        "#,
+/// Those binaries burned with pending txns too. One left behind can only be
+/// settled by them, so this refuses to go on: roll back, let it settle, and
+/// deploy again.
+///
+/// Once the binary after this one has dropped those tables, there is nothing
+/// left to copy, and this does nothing. That is what lets it be rolled back to.
+pub async fn copy_postgres_burn_events_to_iceberg(
+    pool: &PgPool,
+    writer: &BurnEventWriter,
+) -> anyhow::Result<()> {
+    let tables_left: bool = sqlx::query_scalar(
+        "SELECT to_regclass('pending_txns') IS NOT NULL AND to_regclass('burn_events') IS NOT NULL",
     )
-    .fetch_all(pool)
-    .await?
-    .iter()
-    .map(|row| -> sqlx::Result<_> {
-        Ok((
-            row.try_get("event")?,
-            Burn::from_row(row)?,
-            row.try_get("at")?,
-        ))
-    })
-    .collect::<sqlx::Result<_>>()?;
+    .fetch_one(pool)
+    .await?;
+    if !tables_left {
+        return Ok(());
+    }
+
+    let pending_txns: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pending_txns")
+        .fetch_one(pool)
+        .await?;
+    anyhow::ensure!(
+        pending_txns == 0,
+        "{pending_txns} pending txns are left from an earlier binary; roll back to settle them"
+    );
+
+    let unsynced: Vec<(String, Burn, DateTime<Utc>)> =
+        sqlx::query("SELECT * FROM burn_events WHERE NOT iceberg_synced ORDER BY at, event")
+            .fetch_all(pool)
+            .await?
+            .iter()
+            .map(|row| -> sqlx::Result<_> {
+                Ok((
+                    row.try_get("event")?,
+                    Burn::from_row(row)?,
+                    row.try_get("at")?,
+                ))
+            })
+            .collect::<sqlx::Result<_>>()?;
 
     for (event, burn, at) in unsynced {
-        let copy = IcebergBurnEvent {
-            event: event.clone(),
-            signature: burn.signature.to_string(),
-            source: burn.source.as_str().to_string(),
-            payer: burn.payer.to_string(),
-            dc_amount: burn.dc_amount,
-            rewardable_bytes: burn.rewardable_bytes,
-            last_valid_block_height: burn.last_valid_block_height,
-            file_ts: burn.file_ts.clone(),
-            at: at.into(),
-        };
-        writer
-            .write_idempotent(&format!("{event}:{}", burn.signature), vec![copy])
-            .await
-            .with_context(|| format!("copying {event} event for burn {burn} to iceberg"))?;
-
+        write(writer, &event, &burn, at).await?;
         sqlx::query(
             "UPDATE burn_events SET iceberg_synced = TRUE WHERE event = $1 AND signature = $2",
         )

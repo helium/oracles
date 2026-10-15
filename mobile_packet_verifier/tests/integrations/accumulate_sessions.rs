@@ -12,8 +12,7 @@ use helium_proto::services::poc_mobile::{
     CarrierIdV2, DataTransferRadioAccessTechnology, DataTransferSessionIngestReportV1,
 };
 use mobile_packet_verifier::{
-    bytes_to_dc, daemon::handle_data_transfer_session_file, iceberg, pending_burns,
-    routing::RoutingKeys,
+    bytes_to_dc, daemon::handle_data_transfer_session_file, iceberg, routing::RoutingKeys,
 };
 use sqlx::PgPool;
 
@@ -42,7 +41,7 @@ async fn accumulate_no_reports(pool: PgPool) -> anyhow::Result<()> {
 
     assert_eq!(written_session_count(&harness).await?, 0);
 
-    let pending = pending_burns::get_all(&pool).await?;
+    let pending = common::burnable(&harness).await?;
     assert!(pending.is_empty());
 
     Ok(())
@@ -116,7 +115,7 @@ async fn accumlate_reports_for_same_key(pool: PgPool) -> anyhow::Result<()> {
 
     assert_eq!(written_session_count(&harness).await?, 2);
 
-    let pending = pending_burns::get_all(&pool).await?;
+    let pending = common::burnable(&harness).await?;
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].dc_to_burn()?, bytes_to_dc(2_000));
 
@@ -171,7 +170,7 @@ async fn accumulate_writes_zero_data_event_as_verified_but_not_for_burning(
 
     assert!(written_session_count(&harness).await? > 0);
 
-    let pending = pending_burns::get_all(&pool).await?;
+    let pending = common::burnable(&harness).await?;
     assert!(pending.is_empty());
 
     Ok(())
@@ -223,7 +222,7 @@ async fn writes_valid_event_to_db(pool: PgPool) -> anyhow::Result<()> {
 
     assert!(written_session_count(&harness).await? > 0);
 
-    let pending = pending_burns::get_all(&pool).await?;
+    let pending = common::burnable(&harness).await?;
     assert_eq!(pending.len(), 1);
 
     Ok(())
@@ -277,7 +276,7 @@ async fn ignores_cbrs_data_sessions(pool: PgPool) -> anyhow::Result<()> {
     // record not written to file or db
     assert_eq!(written_session_count(&harness).await?, 0);
 
-    let pending = pending_burns::get_all(&pool).await?;
+    let pending = common::burnable(&harness).await?;
     assert!(pending.is_empty());
 
     Ok(())
@@ -332,7 +331,7 @@ async fn ignores_invalid_gateway_keys(pool: PgPool) -> anyhow::Result<()> {
     // record written to file, but not db
     assert!(written_session_count(&harness).await? > 0);
 
-    let pending = pending_burns::get_all(&pool).await?;
+    let pending = common::burnable(&harness).await?;
     assert!(pending.is_empty());
 
     Ok(())
@@ -387,7 +386,7 @@ async fn ignores_invalid_routing_keys(pool: PgPool) -> anyhow::Result<()> {
     // record written to file, but not db
     assert!(written_session_count(&harness).await? > 0);
 
-    let pending = pending_burns::get_all(&pool).await?;
+    let pending = common::burnable(&harness).await?;
     assert!(pending.is_empty());
 
     Ok(())
@@ -442,7 +441,7 @@ async fn ban_type_all_sessions_are_valid_with_zero_rewardable_bytes(
     )
     .await?;
 
-    assert_banned_session_written_with_zero_rewardable_bytes(&pool, &harness).await
+    assert_banned_session_written_with_zero_rewardable_bytes(&harness).await
 }
 
 #[sqlx::test]
@@ -494,7 +493,7 @@ async fn ban_type_data_sessions_are_valid_with_zero_rewardable_bytes(
     )
     .await?;
 
-    assert_banned_session_written_with_zero_rewardable_bytes(&pool, &harness).await
+    assert_banned_session_written_with_zero_rewardable_bytes(&harness).await
 }
 
 #[sqlx::test]
@@ -584,7 +583,7 @@ async fn allows_ban_type_poc_keys(pool: PgPool) -> anyhow::Result<()> {
     // record written to file and db
     assert!(written_session_count(&harness).await? > 0);
 
-    let pending = pending_burns::get_all(&pool).await?;
+    let pending = common::burnable(&harness).await?;
     assert!(!pending.is_empty());
     Ok(())
 }
@@ -662,7 +661,7 @@ async fn allows_expired_ban_type_data_transfer_keys(pool: PgPool) -> anyhow::Res
     // record written to file and db
     assert!(written_session_count(&harness).await? > 0);
 
-    let pending = pending_burns::get_all(&pool).await?;
+    let pending = common::burnable(&harness).await?;
     assert!(!pending.is_empty());
 
     Ok(())
@@ -827,100 +826,6 @@ async fn record_index_counts_records_that_fail_to_decode(pool: PgPool) -> anyhow
     Ok(())
 }
 
-/// Ingest writes the Postgres copy of `data_transfer.sessions` with exactly the
-/// rows it writes to Iceberg, and saving a file again adds nothing.
-#[sqlx::test]
-async fn postgres_sessions_match_iceberg_sessions(pool: PgPool) -> anyhow::Result<()> {
-    let harness = common::setup_iceberg().await?;
-    let session_writer = harness
-        .get_table_writer(iceberg::session::TABLE_NAME)
-        .await?;
-    let invalid_session_writer = harness
-        .get_table_writer(iceberg::invalid_session::TABLE_NAME)
-        .await?;
-
-    let known = [
-        PublicKeyBinary::from(vec![1]),
-        PublicKeyBinary::from(vec![2]),
-    ];
-    let unknown = PublicKeyBinary::from(vec![3]);
-    common::hotspot_inventory::seed(
-        &harness,
-        known
-            .iter()
-            .map(|gw| MobileHotspotInventory::known(gw, Utc::now() - Duration::hours(1)))
-            .collect(),
-    )
-    .await?;
-    let resolver = common::gateway_resolver(&harness).await?;
-    let routing_keys: RoutingKeys = known.iter().cloned().collect();
-
-    let mut txn = pool.begin().await?;
-    let banned_radios = common::bans::resolver(&harness)
-        .await?
-        .banned_radios(Utc::now())
-        .await?;
-    handle_data_transfer_session_file(
-        &mut txn,
-        &session_writer,
-        &invalid_session_writer,
-        "test_write_id",
-        banned_radios,
-        &resolver,
-        &routing_keys,
-        Utc::now(),
-        futures::stream::iter(
-            [&known[0], &unknown, &known[1]]
-                .into_iter()
-                .map(|gw| make_report(gw).into()),
-        ),
-    )
-    .await?;
-    txn.commit().await?;
-
-    let iceberg_rows = iceberg::session::get_all(harness.trino()).await?;
-    let mut expected: Vec<(i64, i64, String, String, i64, String)> = iceberg_rows
-        .iter()
-        .map(|s| {
-            (
-                s.file_ts as i64,
-                s.record_index as i64,
-                s.payer.clone(),
-                s.data_transfer_event_pub_key.clone(),
-                s.rewardable_bytes as i64,
-                s.event_id.clone(),
-            )
-        })
-        .collect();
-    expected.sort();
-    assert_eq!(
-        expected.len(),
-        2,
-        "the unknown gateway's report is rejected"
-    );
-
-    async fn postgres_rows(
-        pool: &PgPool,
-    ) -> anyhow::Result<Vec<(i64, i64, String, String, i64, String)>> {
-        Ok(sqlx::query_as(
-            r#"
-            SELECT file_ts, record_index, payer, data_transfer_event_pub_key, rewardable_bytes, event_id
-            FROM sessions ORDER BY file_ts, record_index
-            "#,
-        )
-        .fetch_all(pool)
-        .await?)
-    }
-    assert_eq!(postgres_rows(&pool).await?, expected);
-
-    let mut txn = pool.begin().await?;
-    mobile_packet_verifier::sessions::save(&mut txn, &iceberg_rows).await?;
-    txn.commit().await?;
-    assert_eq!(postgres_rows(&pool).await?, expected);
-
-    Ok(())
-}
-
 /// A gateway written to the inventory *after* the resolver built its snapshot is
 /// not in that snapshot, so `is_gateway_known` must fall back to the per-pubkey
 /// Trino query — which finds it and marks the session valid.
@@ -970,7 +875,7 @@ async fn fallback_resolves_gateway_added_after_snapshot(pool: PgPool) -> anyhow:
     txn.commit().await?;
 
     // Valid only if the fallback query found it — the snapshot was empty.
-    let pending = pending_burns::get_all(&pool).await?;
+    let pending = common::burnable(&harness).await?;
     assert_eq!(pending.len(), 1);
 
     Ok(())
@@ -1026,7 +931,7 @@ async fn fallback_filters_on_inserted_at_not_received_timestamp(
 
     // Known via `inserted_at` (report_time - 1h ≤ report_time); it would be
     // rejected if the query used `received_timestamp` (report_time + 1h).
-    let pending = pending_burns::get_all(&pool).await?;
+    let pending = common::burnable(&harness).await?;
     assert_eq!(pending.len(), 1);
 
     Ok(())
@@ -1089,7 +994,7 @@ async fn run_accumulate_sessions(
 
     let mut txn = pool.begin().await?;
 
-    let ts = Utc::now();
+    let ts = common::next_file_ts();
 
     let banned_radios = common::bans::resolver(harness)
         .await?
@@ -1100,7 +1005,7 @@ async fn run_accumulate_sessions(
         &mut txn,
         iceberg_writer,
         invalid_session_writer,
-        "test_write_id",
+        &common::file_write_id(ts),
         banned_radios,
         &resolver,
         &routing_keys,
@@ -1125,7 +1030,6 @@ async fn written_session_count(harness: &IcebergTestHarness) -> anyhow::Result<u
 /// A banned hotspot's session is written as valid (to the iceberg sessions
 /// table) with its rewardable bytes zeroed, so nothing is burned or rewarded.
 async fn assert_banned_session_written_with_zero_rewardable_bytes(
-    pool: &PgPool,
     harness: &IcebergTestHarness,
 ) -> anyhow::Result<()> {
     let trino = harness.trino();
@@ -1134,7 +1038,7 @@ async fn assert_banned_session_written_with_zero_rewardable_bytes(
     assert_eq!(sessions[0].rewardable_bytes, 0);
     assert!(iceberg::invalid_session::get_all(trino).await?.is_empty());
 
-    let pending = pending_burns::get_all(pool).await?;
+    let pending = common::burnable(harness).await?;
     assert!(pending.is_empty());
 
     Ok(())

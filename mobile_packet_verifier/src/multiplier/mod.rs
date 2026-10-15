@@ -28,7 +28,6 @@ use task_manager::{ManagedTask, TaskManager};
 
 use crate::gateway::GatewayResolver;
 
-pub mod db;
 pub mod ingestor;
 
 #[derive(Debug, Deserialize, Serialize)]

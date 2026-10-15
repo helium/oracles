@@ -57,19 +57,13 @@ pub struct Settings {
         default = "default_txn_confirmation_check_interval"
     )]
     pub txn_confirmation_check_interval: Duration,
-    /// The first ingest file timestamp from which every session is in the
-    /// Postgres `sessions` table and every burn is in the burn event log. Set
-    /// it an hour after the first deploy that logs burns, and again after any
-    /// rollback past that deploy. Burns are worked out from the event log, so
-    /// until it is set nothing is burned. Startup refuses a floor that a binary
-    /// from before session keys ran after; see [`crate::floor`].
+    /// The first ingest file timestamp from which every burn is in the burn
+    /// event log. Nothing before it is burned, and until it is set nothing is
+    /// burned at all. Keep it at the value the deploys before this one used.
+    /// Startup refuses a floor that a binary from before session keys ran
+    /// after; see [`crate::floor`].
     #[serde(default)]
     pub burn_events_floor: Option<DateTime<Utc>>,
-    /// Where the burn reads what is left to burn and which burns are
-    /// unresolved. Both stores are written either way, so this can be flipped
-    /// back and forth.
-    #[serde(default)]
-    pub burn_source: crate::burner::BurnSource,
 
     /// HIP-150 data transfer multiplier tickets.
     pub multiplier: multiplier::MultiplierSettings,

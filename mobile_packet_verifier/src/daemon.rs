@@ -1,14 +1,14 @@
 use crate::{
     accumulate::{accumulate_sessions, AccumulatedSessions},
     banning::{BanResolver, BannedRadios},
+    burn_events,
     burner::{BurnWriters, Burner},
     event_ids::EventIdPurger,
     floor,
     gateway::GatewayResolver,
     iceberg::{self, DataTransferWriter, InvalidDataTransferWriter},
-    multiplier, pending_burns, rollup,
+    multiplier, rollup,
     routing::RoutingKeys,
-    sessions,
     settings::Settings,
 };
 use anyhow::{bail, Context, Result};
@@ -38,7 +38,6 @@ pub enum DaemonEvent {
 }
 
 pub struct Daemon<S> {
-    pool: Pool<Postgres>,
     burner: Burner<S>,
     burn_period: Duration,
     min_burn_period: Duration,
@@ -49,7 +48,6 @@ pub struct Daemon<S> {
 
 impl<S> Daemon<S> {
     pub fn new(
-        pool: Pool<Postgres>,
         burn_period: Duration,
         min_burn_period: Duration,
         initial_burn_delay: Duration,
@@ -58,7 +56,6 @@ impl<S> Daemon<S> {
     ) -> Self {
         let (event_tx, _event_rx) = tokio::sync::broadcast::channel(100);
         Self {
-            pool,
             burner,
             burn_period,
             min_burn_period,
@@ -93,7 +90,7 @@ where
                 biased;
                 _ = &mut shutdown => return Ok(()),
                 _ = sleep_until(burn_time) => {
-                    match self.burner.confirm_and_burn(&self.pool).await {
+                    match self.burner.confirm_and_burn().await {
                         Ok(_) => {
                             let _ = self.event_tx.send(DaemonEvent::BurnSuccess);
                             burn_time = Instant::now() + self.burn_period;
@@ -140,15 +137,7 @@ pub async fn handle_data_transfer_session_file(
     let AccumulatedSessions {
         iceberg_sessions,
         invalid_iceberg_sessions,
-        db_sessions,
     } = sessions;
-
-    pending_burns::save_data_transfer_sessions(txn, &db_sessions)
-        .await
-        .context("saving to db")?;
-    sessions::save(txn, &iceberg_sessions)
-        .await
-        .context("saving sessions to db")?;
 
     iceberg_writer
         .write_idempotent(write_id, iceberg_sessions)
@@ -280,8 +269,6 @@ impl Cmd {
         let pool = settings.database.connect("mobile-packet-verifier").await?;
         run_migrations(&pool).await?;
 
-        pending_burns::initialize(&pool).await?;
-
         // Set up the solana network:
         let solana = if settings.enable_solana_integration {
             let Some(ref solana_settings) = settings.solana else {
@@ -306,6 +293,12 @@ impl Cmd {
         let burned_session_writer = writers.burned_session;
         let multiplier_ticket_writer = writers.multiplier_ticket;
 
+        // Burning has moved off Postgres for good. Copy over anything an
+        // earlier binary logged there and didn't copy, then mark the log so
+        // that binary refuses to burn from Postgres after a rollback.
+        burn_events::copy_postgres_burn_events_to_iceberg(&pool, &writers.burn_event).await?;
+        burn_events::mark_postgres_retired(&writers.burn_event).await?;
+
         let burner = Burner::new(
             solana,
             settings.txn_confirmation_retry_attempts,
@@ -314,13 +307,12 @@ impl Cmd {
                 burned_sessions: burned_session_writer,
                 burn_events: writers.burn_event,
             },
+            rollup::IcebergBurnReader::new(
+                trino_client::Client::from_settings(&settings.trino)?,
+                settings.iceberg_settings.connect().await?,
+            ),
         )
-        .with_floor(settings.burn_events_floor)
-        .with_source(settings.burn_source)
-        .with_iceberg(Some(rollup::IcebergBurnReader::new(
-            trino_client::Client::from_settings(&settings.trino)?,
-            settings.iceberg_settings.connect().await?,
-        )));
+        .with_floor(settings.burn_events_floor);
 
         let (reports, reports_server) = file_source::Continuous::prost_source()
             .state(pool.clone())
@@ -350,7 +342,6 @@ impl Cmd {
         );
 
         let daemon = Daemon::new(
-            pool.clone(),
             settings.burn_period,
             settings.min_burn_period,
             // Long enough that a burn the previous binary sent before it

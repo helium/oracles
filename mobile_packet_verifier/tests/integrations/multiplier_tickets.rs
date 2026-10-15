@@ -1,17 +1,16 @@
-//! HIP-150 data transfer multiplier tickets: whether a ticket counts, and what
-//! it grants.
+//! HIP-150 data transfer multiplier tickets: whether a ticket counts, and how
+//! it is recorded.
 //!
-//! `ticket_status` decides whether a ticket is valid. `granted_multiplier` turns
-//! a verified ticket into a grant, or into nothing. Both are pure functions, so
-//! they are tested directly rather than through a file poller.
+//! `ticket_status` decides whether a ticket is valid. It is a pure function, so
+//! it is tested directly rather than through a file poller.
 //!
 //! Which grant is in force for a given hotspot at a given time is a property of
-//! the Postgres table and the burn's join, so those tests live in
+//! the ticket history and the burn's read of it, so those tests live in
 //! `apply_multiplier.rs` where the real read path is.
 
 use chrono::{DateTime, Duration, Utc};
 use file_store_oracles::mobile::data_transfer_multiplier::{
-    DataTransferMultiplier, DataTransferMultiplierTicket, DataTransferMultiplierTicketReport,
+    DataTransferMultiplierTicket, DataTransferMultiplierTicketReport,
     VerifiedDataTransferMultiplierTicketReport,
     VerifiedDataTransferMultiplierTicketStatus as Status,
 };
@@ -66,65 +65,6 @@ fn verified(
         verified_timestamp: report.received_timestamp,
         report,
         status,
-    }
-}
-
-/// What a verified ticket grants, and to whom.
-///
-/// This is the gate between "we ruled on a ticket" and "a hotspot's data credits
-/// are worth more". Only valid tickets pass it.
-mod grants {
-    use super::*;
-    use mobile_packet_verifier::multiplier::ingestor::granted_multiplier;
-
-    #[test]
-    fn a_valid_ticket_grants_its_multiplier() {
-        let now = Utc::now();
-        let signed = now - Duration::minutes(1);
-        let grant = granted_multiplier(&verified(
-            ticket(&hotspot(1), dec!(1.5), signed, now),
-            Status::Valid,
-        ))
-        .expect("a valid ticket grants something");
-
-        assert_eq!(grant.hotspot_pubkey, hotspot(1));
-        assert_eq!(
-            grant.multiplier,
-            DataTransferMultiplier::new(dec!(1.5)).unwrap()
-        );
-        // The signed time, not the received one: the issuer says when the grant
-        // starts, and the history is ordered on the same value.
-        assert_eq!(grant.effective_timestamp, signed);
-    }
-
-    /// A refused ticket grants nothing, whatever it was refused for. It still
-    /// gets a verified report and a history row; it just never reaches the burn.
-    #[test]
-    fn a_refused_ticket_grants_nothing() {
-        let now = Utc::now();
-        for status in [
-            Status::InvalidSigner,
-            Status::InvalidMultiplier,
-            Status::InvalidHotspotKey,
-            Status::InvalidTimestamp,
-        ] {
-            let report = ticket(&hotspot(1), dec!(5), now - Duration::minutes(1), now);
-            assert!(
-                granted_multiplier(&verified(report, status)).is_none(),
-                "{} must not grant anything",
-                status.as_str_name()
-            );
-        }
-    }
-
-    /// Belt and braces. `ticket_status` refuses an absent multiplier, so a
-    /// ticket cannot be both valid and empty unless the two checks have drifted
-    /// apart. If they ever do, grant nothing rather than guess.
-    #[test]
-    fn a_valid_ticket_with_no_multiplier_grants_nothing() {
-        let now = Utc::now();
-        let report = ticket_with(&hotspot(1), None, now - Duration::minutes(1), now);
-        assert!(granted_multiplier(&verified(report, Status::Valid)).is_none());
     }
 }
 

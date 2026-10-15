@@ -42,7 +42,6 @@ async fn burn_metric_reports_0_for_burned_payers_and_the_debt_for_stuck_ones(
     let invalid_session_writer = harness
         .get_table_writer(iceberg::invalid_session::TABLE_NAME)
         .await?;
-    let burn_writer = common::burn_writers(&harness).await?;
 
     let payer_key =
         PublicKeyBinary::from_str("112c85vbMr7afNc88QhTginpDEVNC5miouLWJstsX6mCaLxf8WRa")?;
@@ -91,7 +90,7 @@ async fn burn_metric_reports_0_for_burned_payers_and_the_debt_for_stuck_ones(
     // ...and a second payer whose hotspot carries a 1.5 multiplier.
     let multiplied_gateway = PublicKeyBinary::from(vec![2]);
     let multiplied_payer = PublicKeyBinary::from(vec![9]);
-    grant_multiplier(&pool, &multiplied_gateway).await?;
+    grant_multiplier(&harness, &multiplied_gateway).await?;
     run_accumulate_sessions(
         &pool,
         &harness,
@@ -113,7 +112,7 @@ async fn burn_metric_reports_0_for_burned_payers_and_the_debt_for_stuck_ones(
     // figure.
     let broke_gateway = PublicKeyBinary::from(vec![3]);
     let broke_payer = PublicKeyBinary::from(vec![8]);
-    grant_multiplier(&pool, &broke_gateway).await?;
+    grant_multiplier(&harness, &broke_gateway).await?;
     run_accumulate_sessions(
         &pool,
         &harness,
@@ -126,10 +125,9 @@ async fn burn_metric_reports_0_for_burned_payers_and_the_debt_for_stuck_ones(
     .await?;
 
     run_burner(
-        &pool,
+        &harness,
         &[&payer_key, &multiplied_payer],
         &[(&broke_payer, 10)],
-        burn_writer.clone(),
     )
     .await?;
 
@@ -154,7 +152,7 @@ async fn burn_metric_reports_0_for_burned_payers_and_the_debt_for_stuck_ones(
         &invalid_session_writer,
     )
     .await?;
-    run_burner(&pool, &[], &[(&broke_payer, 10)], burn_writer).await?;
+    run_burner(&harness, &[], &[(&broke_payer, 10)]).await?;
     // 800 DC of bytes now, still at 1.5x.
     metrics.assert_pending_dc_burn(&broke_payer, 1200).await?;
 
@@ -162,7 +160,9 @@ async fn burn_metric_reports_0_for_burned_payers_and_the_debt_for_stuck_ones(
     let all_sessions = iceberg::session::get_all(trino).await?;
     let all_burns = iceberg::burned_session::get_all(trino).await?;
 
-    assert_eq!(all_sessions.len(), 2000, "individual sessions");
+    // 2,000 from the first payer's file, and one in each of the three files
+    // after it.
+    assert_eq!(all_sessions.len(), 2003, "individual sessions");
     assert_eq!(all_burns.len(), 2, "one combined burn per payer");
     assert!(
         all_burns.iter().any(|b| b.num_dcs == 300),
@@ -186,14 +186,13 @@ async fn burned_dc_is_split_by_multiplier(pool: PgPool) -> anyhow::Result<()> {
     let invalid_session_writer = harness
         .get_table_writer(iceberg::invalid_session::TABLE_NAME)
         .await?;
-    let burn_writer = common::burn_writers(&harness).await?;
 
     // Its own payer, because the exporter is shared with the other tests here.
     let payer_key = PublicKeyBinary::from(vec![7]);
     let plain = PublicKeyBinary::from(vec![20]);
     let boosted = PublicKeyBinary::from(vec![21]);
 
-    grant_multiplier(&pool, &boosted).await?;
+    grant_multiplier(&harness, &boosted).await?;
 
     let metrics = TestMetrics::shared();
 
@@ -210,7 +209,7 @@ async fn burned_dc_is_split_by_multiplier(pool: PgPool) -> anyhow::Result<()> {
         &invalid_session_writer,
     )
     .await?;
-    run_burner(&pool, &[&payer_key], &[], burn_writer).await?;
+    run_burner(&harness, &[&payer_key], &[]).await?;
 
     // 100 DC at 1x, and 200 DC at 1.5x charged as 300.
     metrics.assert_burned_at(&payer_key, "1", 100).await?;
@@ -254,22 +253,17 @@ fn mk_dt_for(
     }
 }
 
-async fn grant_multiplier(pool: &PgPool, gateway: &PublicKeyBinary) -> anyhow::Result<()> {
-    use file_store_oracles::mobile::data_transfer_multiplier::DataTransferMultiplier;
-    use mobile_packet_verifier::multiplier::db::{self, GrantedMultiplier};
-
-    let mut txn = pool.begin().await?;
-    db::save(
-        &mut txn,
-        &[GrantedMultiplier {
-            hotspot_pubkey: gateway.clone(),
-            multiplier: DataTransferMultiplier::new(rust_decimal::dec!(1.5))?,
-            effective_timestamp: Utc::now() - Duration::hours(1),
-        }],
+async fn grant_multiplier(
+    harness: &IcebergTestHarness,
+    gateway: &PublicKeyBinary,
+) -> anyhow::Result<()> {
+    common::grant_multiplier(
+        harness,
+        gateway,
+        rust_decimal::dec!(1.5),
+        Utc::now() - Duration::hours(1),
     )
-    .await?;
-    txn.commit().await?;
-    Ok(())
+    .await
 }
 
 async fn run_accumulate_sessions(
@@ -292,14 +286,14 @@ async fn run_accumulate_sessions(
 
     let mut txn = pool.begin().await?;
 
-    let ts = Utc::now();
+    let ts = common::next_file_ts();
 
     let banned_radios = BannedRadios::default();
     handle_data_transfer_session_file(
         &mut txn,
         iceberg_writer,
         invalid_session_writer,
-        "test_write_id",
+        &common::file_write_id(ts),
         banned_radios,
         &resolver,
         &routing_keys,
@@ -316,13 +310,13 @@ async fn run_accumulate_sessions(
 /// `funded` gets enough to burn anything; `underfunded` gets the balance given,
 /// which is how a payer is made to fail the balance check.
 async fn run_burner(
-    pool: &PgPool,
+    harness: &IcebergTestHarness,
     funded: &[&PublicKeyBinary],
     underfunded: &[(&PublicKeyBinary, u64)],
-    iceberg_writer: mobile_packet_verifier::burner::BurnWriters,
 ) -> anyhow::Result<()> {
     let solana_network = solana::burn::TestSolanaClientMap::default();
-    // `burn` visits every payer with pending rows, and asks each for a balance.
+    // `burn` visits every payer with sessions to burn, and asks each for a
+    // balance.
     for payer_key in funded {
         solana_network.insert(payer_key, 900_000_000).await;
     }
@@ -330,12 +324,13 @@ async fn run_burner(
         solana_network.insert(payer_key, *balance).await;
     }
     common::burner(
+        harness,
         solana_network.clone(),
         0,
         std::time::Duration::default(),
-        iceberg_writer,
     )
-    .burn(pool)
+    .await?
+    .burn()
     .await?;
 
     Ok(())

@@ -11,10 +11,8 @@ pub mod gateway;
 pub mod iceberg;
 pub mod multiplier;
 pub mod pending_burns;
-pub mod pending_txns;
 pub mod rollup;
 pub mod routing;
-pub mod sessions;
 pub mod settings;
 
 const BYTES_PER_DC: u64 = 100_000;
