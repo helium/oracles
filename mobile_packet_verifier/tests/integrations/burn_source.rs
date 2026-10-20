@@ -10,7 +10,7 @@ use mobile_packet_verifier::{
     burn_events::{self, Burn, Event, Source, POSTGRES_RETIRED},
     burner::{BurnSource, Burner},
     bytes_to_dc,
-    iceberg::{burned_session, IcebergBurnEvent},
+    iceberg::{burn_event, burned_session, IcebergBurnEvent},
     pending_burns, rollup,
 };
 use solana::{burn::TestSolanaClientMap, Signature};
@@ -260,6 +260,117 @@ async fn burning_from_iceberg_needs_an_iceberg_reader(pool: PgPool) -> anyhow::R
 
     let err = burner.burn(&pool).await.unwrap_err();
     assert!(err.to_string().contains("no iceberg reader"), "{err:#}");
+
+    Ok(())
+}
+
+/// Forget a file in Postgres. The next binary writes sessions to Iceberg only,
+/// so this is how a file it ingested looks after a rollback to this one.
+async fn only_in_iceberg(pool: &PgPool, file: DateTime<Utc>) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM sessions WHERE file_ts = $1")
+        .bind(file.timestamp_millis())
+        .execute(pool)
+        .await?;
+    sqlx::query("DELETE FROM data_transfer_sessions WHERE last_timestamp = $1")
+        .bind(file)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+#[sqlx::test]
+async fn burning_from_iceberg_takes_over_from_the_next_binary(pool: PgPool) -> anyhow::Result<()> {
+    // What a rollback from the next binary leaves: sessions, burns and the
+    // postgres-retired marker in Iceberg only, with two burns still in flight,
+    // one that landed and one that never will. Burning from Iceberg settles
+    // both and burns what is left, each file once.
+    let harness = common::setup_iceberg().await?;
+    let payer = key(100);
+    let landed_file =
+        common::seed_sessions_everywhere(&pool, &harness, &[(&payer, &key(1), 1_000_000)]).await?;
+    let failed_file =
+        common::seed_sessions_everywhere(&pool, &harness, &[(&payer, &key(1), 2_000_000)]).await?;
+    let new_file =
+        common::seed_sessions_everywhere(&pool, &harness, &[(&payer, &key(1), 3_000_000)]).await?;
+    for file in [landed_file, failed_file, new_file] {
+        only_in_iceberg(&pool, file).await?;
+    }
+
+    let landed = Signature::new_unique();
+    let failed = Signature::new_unique();
+    let events = common::burn_writers(&harness).await?.burn_events;
+    for (signature, file, bytes) in [
+        (landed, landed_file, 1_000_000),
+        (failed, failed_file, 2_000_000),
+    ] {
+        events
+            .write_idempotent(
+                &format!("submitted:{signature}"),
+                vec![IcebergBurnEvent {
+                    event: Event::Submitted.as_str().to_string(),
+                    signature: signature.to_string(),
+                    source: Source::EventLog.as_str().to_string(),
+                    payer: payer.to_string(),
+                    dc_amount: bytes_to_dc(bytes),
+                    rewardable_bytes: bytes,
+                    last_valid_block_height: 100,
+                    file_ts: vec![file.timestamp_millis() as u64],
+                    at: Utc::now().into(),
+                }],
+            )
+            .await?;
+    }
+    events
+        .write_idempotent(
+            POSTGRES_RETIRED,
+            vec![IcebergBurnEvent {
+                event: POSTGRES_RETIRED.to_string(),
+                signature: POSTGRES_RETIRED.to_string(),
+                source: Source::EventLog.as_str().to_string(),
+                payer: String::new(),
+                dc_amount: 0,
+                rewardable_bytes: 0,
+                last_valid_block_height: 0,
+                file_ts: vec![],
+                at: Utc::now().into(),
+            }],
+        )
+        .await?;
+
+    let solana = TestSolanaClientMap::with(&[(&payer, 1_000_000)]).await;
+    solana.add_confirmed(landed).await;
+    solana.set_block_height(100 + 151).await;
+    let burner = burner(&harness, &solana, BurnSource::Iceberg).await?;
+    burner.confirm_and_burn(&pool).await?;
+
+    let ms = |file: DateTime<Utc>| file.timestamp_millis() as u64;
+    let mut outcomes: Vec<(String, Vec<u64>)> = burn_event::get_all(harness.trino())
+        .await?
+        .into_iter()
+        .filter(|e| e.event == "burned" || e.event == "failed")
+        .map(|e| (e.event, e.file_ts))
+        .collect();
+    outcomes.sort();
+    assert_eq!(
+        outcomes,
+        vec![
+            ("burned".into(), vec![ms(landed_file)]),
+            ("burned".into(), vec![ms(failed_file), ms(new_file)]),
+            ("failed".into(), vec![ms(failed_file)]),
+        ]
+    );
+    assert_eq!(
+        burned_dc(&harness, &payer).await?,
+        bytes_to_dc(1_000_000) + bytes_to_dc(5_000_000),
+        "the landed burn's sessions once, then the rest in one burn"
+    );
+
+    let reader = rollup::IcebergBurnReader::new(
+        trino_client::Client::from_client(harness.owned_trino().await?),
+        harness.iceberg_catalog().clone(),
+    );
+    assert!(reader.unresolved().await?.is_empty());
+    assert!(reader.rollup(DateTime::UNIX_EPOCH).await?.is_empty());
 
     Ok(())
 }
