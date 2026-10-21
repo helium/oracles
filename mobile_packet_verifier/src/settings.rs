@@ -61,7 +61,8 @@ pub struct Settings {
     /// Postgres `sessions` table and every burn is in the burn event log. Set
     /// it an hour after the first deploy that logs burns, and again after any
     /// rollback past that deploy. Until it is set, burns are not compared
-    /// against the event log.
+    /// against the event log. Startup refuses a floor that a binary from before
+    /// session keys ran after; see [`crate::floor`].
     #[serde(default)]
     pub burn_events_floor: Option<DateTime<Utc>>,
 

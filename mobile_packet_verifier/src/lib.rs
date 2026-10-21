@@ -6,6 +6,7 @@ pub mod burn_events;
 pub mod burner;
 pub mod daemon;
 pub mod event_ids;
+pub mod floor;
 pub mod gateway;
 pub mod iceberg;
 pub mod multiplier;

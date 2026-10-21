@@ -3,6 +3,7 @@ use crate::{
     banning::{BanResolver, BannedRadios},
     burner::{BurnWriters, Burner},
     event_ids::EventIdPurger,
+    floor,
     gateway::GatewayResolver,
     iceberg::{self, DataTransferWriter, InvalidDataTransferWriter},
     multiplier, pending_burns,
@@ -293,6 +294,13 @@ impl Cmd {
         };
 
         let writers = iceberg::get_writers(&settings.iceberg_settings).await?;
+
+        // A floor set too early stops the deploy here, before anything is
+        // burned or compared against it.
+        if let Some(floor) = settings.burn_events_floor {
+            floor::check(&settings.trino, floor).await?;
+        }
+
         let session_writer = writers.session;
         let invalid_session_writer = writers.invalid_session;
         let burned_session_writer = writers.burned_session;

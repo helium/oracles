@@ -30,6 +30,9 @@ routing_keys = ""
 # `sessions` table and every burn is in the burn event log. Set it an hour
 # after the first deploy that logs burns, and again after any rollback past
 # that deploy. Until it is set, burns are not compared against the event log.
+# Startup refuses a floor earlier than rows written without file_ts, which
+# only a binary from before session keys writes. It reads
+# data_transfer.sessions through [trino] catalog to check.
 # burn_events_floor = "2026-10-20T00:00:00Z"
 
 # How often the in-memory snapshot of known gateways is refreshed from Trino.
@@ -47,9 +50,12 @@ port = 8080
 # Trino user. Required.
 user = "mobile-packet-verifier"
 
-# Catalog/schema are optional; both queries are fully qualified, so these are
-# usually left unset.
-# catalog = "network"
+# The catalog backed by the Iceberg REST catalog. Required once
+# burn_events_floor is set: startup checks the floor against
+# data_transfer.sessions through it. The gateway and ban queries are fully
+# qualified (network.chain.mobile_hotspot_inventory, mobile.hotspots.bans), so
+# they are not affected.
+# catalog = "nova"
 # schema = "chain"
 
 # Connect over HTTPS. Default: false

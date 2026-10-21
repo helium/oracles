@@ -1,5 +1,6 @@
+use chrono::{DateTime, Utc};
 use helium_iceberg::{FieldDefinition, IcebergTestHarness, TableDefinition};
-use mobile_packet_verifier::{daemon::run_migrations, iceberg};
+use mobile_packet_verifier::{daemon::run_migrations, floor, iceberg};
 use sqlx::PgPool;
 
 use crate::common;
@@ -75,6 +76,156 @@ async fn writers_refuse_burned_sessions_without_signature() -> anyhow::Result<()
         err.to_string()
             .contains(r#"burned_sessions is missing columns ["signature"]"#),
         "unexpected error: {err:#}"
+    );
+
+    Ok(())
+}
+
+/// `data_transfer.sessions` as it is live: created before session keys, so
+/// file_ts reaches it only by ALTER TABLE. The floor check reads no other
+/// columns.
+async fn sessions_before_session_keys(harness: &IcebergTestHarness) -> anyhow::Result<()> {
+    harness
+        .create_table(
+            TableDefinition::builder(iceberg::NAMESPACE, iceberg::session::TABLE_NAME)
+                .with_fields([FieldDefinition::required_timestamptz(
+                    "report_received_timestamp",
+                )])
+                .build()?,
+        )
+        .await?;
+    Ok(())
+}
+
+async fn add_file_ts(harness: &IcebergTestHarness) -> anyhow::Result<()> {
+    harness
+        .trino()
+        .execute(format!(
+            "ALTER TABLE {}.{} ADD COLUMN file_ts BIGINT",
+            iceberg::NAMESPACE,
+            iceberg::session::TABLE_NAME
+        ))
+        .await?;
+    Ok(())
+}
+
+/// A row from a binary before session keys, received at `received` (UTC).
+/// Before [`add_file_ts`] its data file has no file_ts column at all.
+async fn insert_keyless(harness: &IcebergTestHarness, received: &str) -> anyhow::Result<()> {
+    harness
+        .trino()
+        .execute(format!(
+            "INSERT INTO {}.{} (report_received_timestamp) VALUES (TIMESTAMP '{received} UTC')",
+            iceberg::NAMESPACE,
+            iceberg::session::TABLE_NAME
+        ))
+        .await?;
+    Ok(())
+}
+
+async fn insert_keyed(harness: &IcebergTestHarness, received: &str) -> anyhow::Result<()> {
+    harness
+        .trino()
+        .execute(format!(
+            "INSERT INTO {}.{} (report_received_timestamp, file_ts) \
+             VALUES (TIMESTAMP '{received} UTC', 1)",
+            iceberg::NAMESPACE,
+            iceberg::session::TABLE_NAME
+        ))
+        .await?;
+    Ok(())
+}
+
+async fn check_floor(harness: &IcebergTestHarness, floor: &str) -> anyhow::Result<()> {
+    let trino = trino_client::Client::from_client(harness.owned_trino().await?);
+    floor::require_session_keys_from(&trino, floor.parse::<DateTime<Utc>>()?).await
+}
+
+#[tokio::test]
+async fn floor_check_passes_when_keyless_rows_are_before_the_floor() -> anyhow::Result<()> {
+    let harness = IcebergTestHarness::new().await?;
+    sessions_before_session_keys(&harness).await?;
+    insert_keyless(&harness, "2026-10-19 22:00:00").await?;
+    add_file_ts(&harness).await?;
+    // The binary before session keys, still running after the ALTER, was
+    // replaced before the floor.
+    insert_keyless(&harness, "2026-10-19 23:50:00").await?;
+    insert_keyed(&harness, "2026-10-20 01:00:00").await?;
+
+    check_floor(&harness, "2026-10-20T00:00:00Z").await
+}
+
+#[tokio::test]
+async fn floor_check_refuses_keyless_rows_from_the_floor_on() -> anyhow::Result<()> {
+    let harness = IcebergTestHarness::new().await?;
+    sessions_before_session_keys(&harness).await?;
+    // From before the ALTER, so its data file has no file_ts column.
+    insert_keyless(&harness, "2026-10-20 00:30:00").await?;
+    add_file_ts(&harness).await?;
+    insert_keyless(&harness, "2026-10-20 02:03:00").await?;
+    insert_keyed(&harness, "2026-10-20 03:00:00").await?;
+
+    let Err(err) = check_floor(&harness, "2026-10-20T00:00:00Z").await else {
+        panic!("floor check passed with rows without file_ts after the floor");
+    };
+    let err = err.to_string();
+    assert!(
+        err.contains(
+            "has rows without file_ts received since 2026-10-19T23:55:00Z: \
+             2 of them, the newest at 2026-10-20T02:03:00Z"
+        ),
+        "unexpected error: {err}"
+    );
+    assert!(
+        err.contains("Set burn_events_floor to 2026-10-20T04:00:00Z or later"),
+        "unexpected error: {err}"
+    );
+
+    // The floor it suggests passes.
+    check_floor(&harness, "2026-10-20T04:00:00Z").await
+}
+
+#[tokio::test]
+async fn floor_check_refuses_keyless_rows_received_just_before_the_floor() -> anyhow::Result<()> {
+    // Received a minute before the floor, this report can be in a file opened
+    // at the floor.
+    let harness = IcebergTestHarness::new().await?;
+    sessions_before_session_keys(&harness).await?;
+    add_file_ts(&harness).await?;
+    insert_keyless(&harness, "2026-10-19 23:59:00").await?;
+
+    let Err(err) = check_floor(&harness, "2026-10-20T00:00:00Z").await else {
+        panic!("floor check passed with a row without file_ts a minute before the floor");
+    };
+    assert!(
+        err.to_string().contains("1 of them"),
+        "unexpected error: {err}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn floor_check_requires_a_trino_catalog() -> anyhow::Result<()> {
+    let settings = trino_client::Settings {
+        host: "localhost".to_string(),
+        port: 8080,
+        user: "mobile-packet-verifier".to_string(),
+        catalog: None,
+        schema: None,
+        secure: false,
+        insecure_skip_tls_verify: false,
+        auth: None,
+        session_properties: Default::default(),
+    };
+
+    let Err(err) = floor::check(&settings, "2026-10-20T00:00:00Z".parse()?).await else {
+        panic!("floor check ran without a trino catalog");
+    };
+    assert!(
+        err.to_string()
+            .contains("burn_events_floor is set, but [trino] catalog is not"),
+        "unexpected error: {err}"
     );
 
     Ok(())
