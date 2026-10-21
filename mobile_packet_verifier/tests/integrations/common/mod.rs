@@ -87,6 +87,43 @@ pub async fn seed_sessions(
     entries: &[(&PublicKeyBinary, &PublicKeyBinary, u64)],
 ) -> anyhow::Result<DateTime<Utc>> {
     let file_ts = next_file_ts();
+    let (legacy, rows) = session_rows(entries, file_ts);
+
+    let mut txn = pool.begin().await?;
+    pending_burns::save_data_transfer_sessions(&mut txn, &legacy).await?;
+    sessions::save(&mut txn, &rows).await?;
+    txn.commit().await?;
+    Ok(file_ts)
+}
+
+/// [`seed_sessions`], and write the same rows to Iceberg's
+/// `data_transfer.sessions`, as ingest does.
+pub async fn seed_sessions_everywhere(
+    pool: &PgPool,
+    harness: &IcebergTestHarness,
+    entries: &[(&PublicKeyBinary, &PublicKeyBinary, u64)],
+) -> anyhow::Result<DateTime<Utc>> {
+    let file_ts = next_file_ts();
+    let (legacy, rows) = session_rows(entries, file_ts);
+
+    let writer = harness
+        .get_table_writer::<IcebergDataTransferSession>(iceberg::session::TABLE_NAME)
+        .await?;
+    writer
+        .write_idempotent(&format!("file-{file_ts}"), rows.clone())
+        .await?;
+
+    let mut txn = pool.begin().await?;
+    pending_burns::save_data_transfer_sessions(&mut txn, &legacy).await?;
+    sessions::save(&mut txn, &rows).await?;
+    txn.commit().await?;
+    Ok(file_ts)
+}
+
+fn session_rows(
+    entries: &[(&PublicKeyBinary, &PublicKeyBinary, u64)],
+    file_ts: DateTime<Utc>,
+) -> (Vec<DataTransferSession>, Vec<IcebergDataTransferSession>) {
     let mut legacy = vec![];
     let mut rows = vec![];
     for (record_index, (payer, hotspot, rewardable_bytes)) in entries.iter().enumerate() {
@@ -117,12 +154,7 @@ pub async fn seed_sessions(
             report,
         ));
     }
-
-    let mut txn = pool.begin().await?;
-    pending_burns::save_data_transfer_sessions(&mut txn, &legacy).await?;
-    sessions::save(&mut txn, &rows).await?;
-    txn.commit().await?;
-    Ok(file_ts)
+    (legacy, rows)
 }
 
 /// Build a real [`GatewayResolver`] backed by the harness's Trino, pointed at

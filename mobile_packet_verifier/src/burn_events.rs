@@ -22,6 +22,10 @@ use sqlx::{postgres::PgRow, FromRow, PgPool, Postgres, Row, Transaction};
 
 use crate::iceberg::{BurnEventWriter, IcebergBurnEvent};
 
+/// The event that marks Postgres as retired: burning has moved off Postgres
+/// for good, and Postgres is no longer kept up to date to burn from.
+pub const POSTGRES_RETIRED: &str = "postgres_retired";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     Submitted,
@@ -61,7 +65,7 @@ impl Source {
         }
     }
 
-    fn parse(source: &str) -> anyhow::Result<Self> {
+    pub fn parse(source: &str) -> anyhow::Result<Self> {
         match source {
             "pending_txns" => Ok(Source::PendingTxns),
             "event_log" => Ok(Source::EventLog),

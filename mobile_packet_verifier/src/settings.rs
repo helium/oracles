@@ -65,6 +65,11 @@ pub struct Settings {
     /// from before session keys ran after; see [`crate::floor`].
     #[serde(default)]
     pub burn_events_floor: Option<DateTime<Utc>>,
+    /// Where the burn reads what is left to burn and which burns are
+    /// unresolved. Both stores are written either way, so this can be flipped
+    /// back and forth.
+    #[serde(default)]
+    pub burn_source: crate::burner::BurnSource,
 
     /// HIP-150 data transfer multiplier tickets.
     pub multiplier: multiplier::MultiplierSettings,

@@ -6,7 +6,7 @@ use crate::{
     floor,
     gateway::GatewayResolver,
     iceberg::{self, DataTransferWriter, InvalidDataTransferWriter},
-    multiplier, pending_burns,
+    multiplier, pending_burns, rollup,
     routing::RoutingKeys,
     sessions,
     settings::Settings,
@@ -315,7 +315,12 @@ impl Cmd {
                 burn_events: writers.burn_event,
             },
         )
-        .with_floor(settings.burn_events_floor);
+        .with_floor(settings.burn_events_floor)
+        .with_source(settings.burn_source)
+        .with_iceberg(Some(rollup::IcebergBurnReader::new(
+            trino_client::Client::from_settings(&settings.trino)?,
+            settings.iceberg_settings.connect().await?,
+        )));
 
         let (reports, reports_server) = file_source::Continuous::prost_source()
             .state(pool.clone())

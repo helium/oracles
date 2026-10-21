@@ -35,6 +35,11 @@ routing_keys = ""
 # data_transfer.sessions through [trino] catalog to check.
 # burn_events_floor = "2026-10-20T00:00:00Z"
 
+# Where the burn reads what is left to burn and which burns are unresolved:
+# "postgres" or "iceberg". Both stores are written either way, so this can be
+# flipped back and forth. Default: postgres
+# burn_source = "postgres"
+
 # How often the in-memory snapshot of known gateways is refreshed from Trino.
 # Default: 1 hour
 # gateway_refresh_interval = "1 hour"
@@ -50,11 +55,12 @@ port = 8080
 # Trino user. Required.
 user = "mobile-packet-verifier"
 
-# The catalog backed by the Iceberg REST catalog. Required once
-# burn_events_floor is set: startup checks the floor against
-# data_transfer.sessions through it. The gateway and ban queries are fully
-# qualified (network.chain.mobile_hotspot_inventory, mobile.hotspots.bans), so
-# they are not affected.
+# The catalog backed by the Iceberg REST catalog. Required: the burn reads
+# data_transfer.sessions, data_transfer.burn_events and
+# data_transfer.multiplier_ticket_history through it, and startup checks
+# burn_events_floor against data_transfer.sessions. The gateway and ban queries
+# are fully qualified (network.chain.mobile_hotspot_inventory,
+# mobile.hotspots.bans), so they are not affected.
 # catalog = "nova"
 # schema = "chain"
 

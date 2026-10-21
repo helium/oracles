@@ -25,6 +25,17 @@ const SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5 * 6
 /// How long a burned or empty row stays in `sessions` after its file.
 const SESSION_RETENTION: chrono::Duration = chrono::Duration::days(1);
 
+/// Which store the burn reads from: what is left to burn, which burns are
+/// unresolved, and the rows a burn paid for. Both stores are written either
+/// way, so the two can be switched back and forth.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BurnSource {
+    #[default]
+    Postgres,
+    Iceberg,
+}
+
 /// Where burns are recorded in Iceberg.
 #[derive(Clone)]
 pub struct BurnWriters {
@@ -40,6 +51,8 @@ pub struct Burner<S> {
     burned_sessions: BurnedDataTransferWriter,
     burn_events: BurnEventWriter,
     floor: Option<DateTime<Utc>>,
+    iceberg: Option<rollup::IcebergBurnReader>,
+    source: BurnSource,
 }
 
 impl<S> Burner<S> {
@@ -57,6 +70,8 @@ impl<S> Burner<S> {
             burned_sessions: writers.burned_sessions,
             burn_events: writers.burn_events,
             floor: None,
+            iceberg: None,
+            source: BurnSource::default(),
         }
     }
 
@@ -74,6 +89,19 @@ impl<S> Burner<S> {
         self.floor = floor;
         self
     }
+
+    /// Read the Iceberg tables too, and compare what they say is left to burn
+    /// with what Postgres says, every cycle.
+    pub fn with_iceberg(mut self, iceberg: Option<rollup::IcebergBurnReader>) -> Self {
+        self.iceberg = iceberg;
+        self
+    }
+
+    /// Read from `source`. Burning from Iceberg needs [`Self::with_iceberg`].
+    pub fn with_source(mut self, source: BurnSource) -> Self {
+        self.source = source;
+        self
+    }
 }
 
 impl<S> Burner<S>
@@ -81,6 +109,18 @@ where
     S: SolanaNetwork,
 {
     pub async fn confirm_and_burn(&self, pool: &PgPool) -> anyhow::Result<()> {
+        // Once burning has moved off Postgres for good, Postgres stops being
+        // kept up to date, and burning from it would burn what Iceberg already
+        // has.
+        if self.source == BurnSource::Postgres {
+            if let Some(iceberg) = &self.iceberg {
+                anyhow::ensure!(
+                    !iceberg.postgres_retired().await?,
+                    "burning has moved off postgres for good; set burn_source to iceberg"
+                );
+            }
+        }
+
         burn_events::sync_to_iceberg(pool, &self.burn_events)
             .await
             .context("copying burn events to iceberg")?;
@@ -131,7 +171,7 @@ where
     /// by this binary and then settled by one that does not write events,
     /// after a rollback.
     pub async fn resolve_burns(&self, pool: &PgPool) -> anyhow::Result<()> {
-        for burn in burn_events::unresolved(pool).await? {
+        for burn in self.unresolved(pool).await? {
             let burned = self
                 .settle(&burn.signature, burn.last_valid_block_height)
                 .await?;
@@ -151,7 +191,7 @@ where
                     burn_events::sync_to_iceberg(pool, &self.burn_events).await?;
                 }
                 (true, Source::EventLog) => {
-                    let rows = rollup::postgres_burn(pool, &burn.payer, &burn.file_ts).await?;
+                    let rows = self.burn_rows(pool, &burn).await?;
                     let rewardable_bytes = pending_burns::total_rewardable_bytes(&rows);
                     anyhow::ensure!(
                         rewardable_bytes == burn.rewardable_bytes,
@@ -196,7 +236,7 @@ where
 
         // A burn in flight could still land, so nothing it names can be burned
         // again until it settles.
-        let unresolved = burn_events::unresolved(pool).await?;
+        let unresolved = self.unresolved(pool).await?;
         anyhow::ensure!(
             unresolved.is_empty(),
             "{} burns are unresolved, not burning",
@@ -216,8 +256,11 @@ where
         if let Err(err) = self.compare_with_event_log(pool, floor).await {
             tracing::warn!(?err, "failed to compare burns with the event log");
         }
+        if let Err(err) = self.compare_with_iceberg(pool, floor).await {
+            tracing::warn!(?err, "failed to compare burns with iceberg");
+        }
 
-        for payer_burn in rollup::postgres(pool, floor).await? {
+        for payer_burn in self.left_to_burn(pool, floor).await? {
             let total_dcs = payer_burn.total_dcs;
             let payer = payer_burn.payer.clone();
             // Set the gauge to what this payer owes. It runs before the
@@ -279,6 +322,41 @@ where
         Ok(())
     }
 
+    fn iceberg(&self) -> anyhow::Result<&rollup::IcebergBurnReader> {
+        self.iceberg
+            .as_ref()
+            .context("burn_source is iceberg, but there is no iceberg reader")
+    }
+
+    async fn unresolved(&self, pool: &PgPool) -> anyhow::Result<Vec<Burn>> {
+        match self.source {
+            BurnSource::Postgres => burn_events::unresolved(pool).await,
+            BurnSource::Iceberg => self.iceberg()?.unresolved().await,
+        }
+    }
+
+    async fn left_to_burn(
+        &self,
+        pool: &PgPool,
+        floor: DateTime<Utc>,
+    ) -> anyhow::Result<Vec<pending_burns::PendingPayerBurn>> {
+        match self.source {
+            BurnSource::Postgres => rollup::postgres(pool, floor).await,
+            BurnSource::Iceberg => self.iceberg()?.rollup(floor).await,
+        }
+    }
+
+    async fn burn_rows(
+        &self,
+        pool: &PgPool,
+        burn: &Burn,
+    ) -> anyhow::Result<Vec<pending_burns::DataTransferSession>> {
+        match self.source {
+            BurnSource::Postgres => rollup::postgres_burn(pool, &burn.payer, &burn.file_ts).await,
+            BurnSource::Iceberg => self.iceberg()?.burn(&burn.payer, &burn.file_ts).await,
+        }
+    }
+
     /// Work out what the event-log burn would burn, and compare it with what
     /// the `pending_txns` burn would.
     ///
@@ -298,6 +376,31 @@ where
 
         let before_floor = rollup::legacy_pending_txns_rows_before(pool, floor).await?;
         metrics::gauge!("burn_legacy_pending_txns_rows_before_floor").set(before_floor as f64);
+
+        Ok(mismatches)
+    }
+
+    /// Work out what the Iceberg tables say is left to burn, and compare it
+    /// with what Postgres says. The two run the same rule over the same rows,
+    /// so any difference is a bug in one store or the other.
+    ///
+    /// Returns nothing when no Iceberg reader is configured.
+    pub async fn compare_with_iceberg(
+        &self,
+        pool: &PgPool,
+        floor: DateTime<Utc>,
+    ) -> anyhow::Result<Vec<rollup::Mismatch>> {
+        let Some(iceberg) = &self.iceberg else {
+            return Ok(vec![]);
+        };
+
+        let postgres = rollup::postgres(pool, floor).await?;
+        let iceberg = iceberg.rollup(floor).await?;
+        let mismatches = rollup::compare(&postgres, &iceberg);
+        for mismatch in &mismatches {
+            tracing::warn!(?mismatch, "postgres burn disagrees with iceberg burn");
+        }
+        metrics::gauge!("burn_iceberg_mismatched_payers").set(mismatches.len() as f64);
 
         Ok(mismatches)
     }

@@ -77,6 +77,29 @@ impl DataTransferSession {
         }
     }
 
+    /// One hotspot's sessions in one file, with the multiplier in force for
+    /// that file, looked up somewhere other than Postgres.
+    pub fn new(
+        pub_key: PublicKeyBinary,
+        payer: PublicKeyBinary,
+        uploaded_bytes: u64,
+        downloaded_bytes: u64,
+        rewardable_bytes: u64,
+        multiplier: Decimal,
+        file_time: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            pub_key,
+            payer,
+            uploaded_bytes: uploaded_bytes as i64,
+            downloaded_bytes: downloaded_bytes as i64,
+            rewardable_bytes: rewardable_bytes as i64,
+            multiplier,
+            first_timestamp: file_time,
+            last_timestamp: file_time,
+        }
+    }
+
     pub fn pub_key(&self) -> &PublicKeyBinary {
         &self.pub_key
     }
