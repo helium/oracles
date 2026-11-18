@@ -298,10 +298,37 @@ async fn event_log_burn(pool: &PgPool, files: &[DateTime<Utc>]) -> anyhow::Resul
     Ok(burn)
 }
 
+/// DC counted since the last call, across all payers: in `burned` as burned,
+/// in `burned` as failed, and in `burned_dc_by_multiplier`. Taking a snapshot
+/// resets every counter.
+fn counted_dc(snapshotter: &metrics_util::debugging::Snapshotter) -> (u64, u64, u64) {
+    let (mut burned, mut failed, mut by_multiplier) = (0, 0, 0);
+    for (key, _, _, value) in snapshotter.snapshot().into_vec() {
+        let metrics_util::debugging::DebugValue::Counter(value) = value else {
+            continue;
+        };
+        let key = key.key();
+        let success = key
+            .labels()
+            .find(|label| label.key() == "success")
+            .map(|label| label.value().to_string());
+        match (key.name(), success.as_deref()) {
+            ("burned", Some("true")) => burned += value,
+            ("burned", Some("false")) => failed += value,
+            ("burned_dc_by_multiplier", _) => by_multiplier += value,
+            _ => {}
+        }
+    }
+    (burned, failed, by_multiplier)
+}
+
 #[sqlx::test]
 async fn resolves_an_event_log_burn_that_landed(pool: PgPool) -> anyhow::Result<()> {
     // What a rollback from the event-log burn leaves: a burn in flight, with
     // its sessions still in `data_transfer_sessions` and no pending txn.
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
     let harness = common::setup_iceberg().await?;
     let solana = TestSolanaClientMap::default();
     let burner = burner(&harness, &solana).await?;
@@ -334,6 +361,12 @@ async fn resolves_an_event_log_burn_that_landed(pool: PgPool) -> anyhow::Result<
         legacy_files(&pool).await?,
         vec![later_file],
         "the burned file's legacy rows are gone; the later file's are not"
+    );
+
+    // Counted once, as burned. Nothing else counts a burn from the event log.
+    assert_eq!(
+        counted_dc(&snapshotter),
+        (burn.dc_amount, 0, burn.dc_amount)
     );
 
     Ok(())
@@ -413,6 +446,9 @@ async fn an_event_log_burn_whose_sessions_price_differently_now_is_recorded(
 
 #[sqlx::test]
 async fn resolves_an_event_log_burn_that_failed(pool: PgPool) -> anyhow::Result<()> {
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
     let harness = common::setup_iceberg().await?;
     let solana = TestSolanaClientMap::default();
     solana.add_confirmed(Signature::new_unique()).await;
@@ -440,6 +476,8 @@ async fn resolves_an_event_log_burn_that_failed(pool: PgPool) -> anyhow::Result<
     assert_eq!(left.len(), 1, "burnable again");
     assert_eq!(left[0].total_dcs, burn.dc_amount);
 
+    assert_eq!(counted_dc(&snapshotter), (0, burn.dc_amount, 0));
+
     Ok(())
 }
 
@@ -450,6 +488,9 @@ async fn a_pending_txns_burn_settled_by_an_older_binary_only_logs_its_outcome(
     // Submitted by this binary, then a rollback: the binary before this one
     // settled the pending txn and wrote the burned sessions, but logged
     // nothing. Rolled forward, the burn is unresolved with no pending txn.
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
     let harness = common::setup_iceberg().await?;
     let solana = TestSolanaClientMap::default();
     let burner = burner(&harness, &solana).await?;
@@ -475,6 +516,52 @@ async fn a_pending_txns_burn_settled_by_an_older_binary_only_logs_its_outcome(
     assert!(
         burned_session::get_all(harness.trino()).await?.is_empty(),
         "the older binary wrote them; writing them again would pay twice"
+    );
+    assert_eq!(
+        counted_dc(&snapshotter),
+        (0, 0, 0),
+        "the older binary counted it when it settled the pending txn"
+    );
+
+    Ok(())
+}
+
+#[sqlx::test]
+async fn a_failed_pending_txns_burn_settled_by_an_older_binary_only_logs_its_outcome(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    // As above, but the burn failed. The older binary released its sessions
+    // and counted it as failed, so only the outcome is logged here.
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let harness = common::setup_iceberg().await?;
+    let solana = TestSolanaClientMap::default();
+    let burner = burner(&harness, &solana).await?;
+    let burn = Burn::new(
+        Signature::new_unique(),
+        Source::PendingTxns,
+        payer(),
+        10,
+        10_000_000,
+        100,
+        [file_ts(10)],
+    );
+    solana.add_failed(burn.signature).await;
+    record_event(&pool, Event::Submitted, &burn).await?;
+
+    burner.resolve_burns(&pool).await?;
+
+    let events: Vec<_> = postgres_events(&pool, &burn.signature)
+        .await?
+        .into_iter()
+        .map(|(event, ..)| event)
+        .collect();
+    assert_eq!(events, vec!["submitted", "failed"]);
+    assert_eq!(
+        counted_dc(&snapshotter),
+        (0, 0, 0),
+        "the older binary counted it when it settled the pending txn"
     );
 
     Ok(())
