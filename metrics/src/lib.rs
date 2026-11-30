@@ -50,7 +50,7 @@ macro_rules! record_duration {
 /// Request metrics layer. Measures:
 /// 1. Active requests.
 ///    Incrementing a corresponding Prometheus gauge when the request is
-///    received and decrementing it when it has been responded to.
+///    received and decrementing it when the response future completes or is dropped.
 /// 2. Request handling duration.
 ///    Starting a timer before calling the handler and stopping after the
 ///    handler returns.
@@ -99,6 +99,21 @@ pub struct Requests<S> {
     inner: S,
 }
 
+struct ActiveRequestGuard(metrics::Gauge);
+
+impl ActiveRequestGuard {
+    fn new(gauge: metrics::Gauge) -> Self {
+        gauge.increment(1.0);
+        Self(gauge)
+    }
+}
+
+impl Drop for ActiveRequestGuard {
+    fn drop(&mut self) {
+        self.0.decrement(1.0);
+    }
+}
+
 impl<S, R> Service<R> for Requests<S>
 where
     S: Service<R> + Clone + Send + 'static,
@@ -115,11 +130,11 @@ where
     }
 
     fn call(&mut self, req: R) -> Self::Future {
-        let metric_name_count = self.metric_name_count;
         let metric_name_time = self.metric_name_time;
 
         let timer = std::time::Instant::now();
-        metrics::gauge!(metric_name_count).increment(1.0);
+        // Create the guard here so dropping an unpolled future also decrements the gauge.
+        let active_request = ActiveRequestGuard::new(metrics::gauge!(self.metric_name_count));
 
         let clone = self.inner.clone();
         // take the service that was ready
@@ -127,7 +142,7 @@ where
 
         Box::pin(async move {
             let res = inner.call(req).await;
-            metrics::gauge!(metric_name_count).decrement(1.0);
+            drop(active_request);
             let elapsed_time = timer.elapsed();
             tracing::debug!("request processed in {elapsed_time:?}");
             // TODO What units to use? Is f64 seconds appropriate?
