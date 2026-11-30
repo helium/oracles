@@ -27,6 +27,12 @@ seeds:
       to be submitted for approval. Speeds in Mbps (1 Mbps = 125,000 bytes per
       second), latency in ms, floors inclusive. An average counts only with at
       least `min_sample_count` speedtests behind it.
+
+      There are no `active` rows at present: speedtests are not part of
+      offload eligibility, so `offload_eligibility_history` lists no speedtest
+      reason. Adding a future-dated `active` row brings them back from that
+      date. Nothing reads the `new` row at present either; it is kept because
+      `offload_eligibility_history` fails a run when this table is empty.
     tests:
       - dbt_utils.unique_combination_of_columns:
           arguments:

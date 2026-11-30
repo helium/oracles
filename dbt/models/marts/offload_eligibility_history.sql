@@ -41,9 +41,11 @@
 -- 00:00 UTC on its `effective_from` until the next. A moment is judged by the
 -- rules in effect then; a heartbeat's fix age and distance by the rules in
 -- effect when it arrived. Before the first active floor no speedtest reason
--- applies. A run fails rather than judge with an empty rules table: `dbt seed`
--- reloads a seed by dropping and refilling it, and a run caught in between
--- would otherwise append rows judged without the speedtest floors.
+-- applies, and at present there is none: speedtests are paused as an
+-- eligibility rule until an `active` row is added again. A run fails rather
+-- than judge with an empty rules table: `dbt seed` reloads a seed by dropping
+-- and refilling it, and a run caught in between would otherwise append rows
+-- judged without the speedtest floors.
 --
 -- WHO. Every hotspot whose current assertion is WIFI_INDOOR or WIFI_OUTDOOR
 -- with an asserted cell, from `chain.mobile_hotspot_assertions`. A hotspot that

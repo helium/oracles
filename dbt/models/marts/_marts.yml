@@ -262,9 +262,8 @@ models:
   - name: offload_eligibility
     description: >
       Current carrier offload eligibility, one row per asserted wifi hotspot:
-      its latest row in `offload_eligibility_history`, plus whether its latest
-      speedtest average meets the bar for submitting a new hotspot. A snapshot
-      rebuilt each run, not a stream; follow the history for changes.
+      its latest row in `offload_eligibility_history`. A snapshot rebuilt each
+      run, not a stream; follow the history for changes.
     columns:
       - name: hotspot_pubkey
         tests: [not_null, unique]
@@ -279,9 +278,3 @@ models:
         description: >
           When the location low run began, while `location` is a failing
           reason; null otherwise.
-      - name: meets_new_hotspot_bar
-        description: >
-          The latest average from the last 48 hours meets the `applies_to =
-          'new'` floor in effect now, with enough samples. For submissions
-          only; nothing removes offload by it.
-        tests: [not_null]
