@@ -18,7 +18,8 @@ use helium_proto::services::poc_mobile::{
 use helium_proto::services::{
     mobile_config::NetworkKeyRole,
     poc_mobile::{
-        Client as PocMobileClient, SubscriberVerifiedMappingEventIngestReportV1,
+        Client as PocMobileClient, SubscriberLocationReqV1, SubscriberLocationRespV1,
+        SubscriberMappingActivityReqV1, SubscriberMappingActivityResV1,
         SubscriberVerifiedMappingEventReqV1, SubscriberVerifiedMappingEventResV1,
     },
 };
@@ -80,18 +81,14 @@ pub async fn setup_mobile_with_verifier<AV: AuthorizationVerifier>(
     let (wifi_heartbeat_tx, _rx) = tokio::sync::mpsc::channel(10);
     let (speedtest_tx, _rx) = tokio::sync::mpsc::channel(10);
     let (data_transfer_tx, data_transfer_rx) = tokio::sync::mpsc::channel(10);
-    let (subscriber_location_tx, _rx) = tokio::sync::mpsc::channel(10);
     let (radio_threshold_tx, _rx) = tokio::sync::mpsc::channel(10);
     let (invalidated_threshold_tx, _rx) = tokio::sync::mpsc::channel(10);
     let (coverage_obj_tx, _rx) = tokio::sync::mpsc::channel(10);
     let (sp_boosted_tx, _rx) = tokio::sync::mpsc::channel(10);
-    let (subscriber_mapping_tx, subscriber_mapping_rx) = tokio::sync::mpsc::channel(10);
     let (hex_usage_stat_tx, hex_usage_stat_rx) = tokio::sync::mpsc::channel(10);
     let (radio_usage_stat_tx, radio_usage_stat_rx) = tokio::sync::mpsc::channel(10);
     let (radio_usage_stat_tx_v2, radio_usage_stat_rx_v2) = tokio::sync::mpsc::channel(10);
     let (unique_connections_tx, unique_connections_rx) = tokio::sync::mpsc::channel(10);
-    let (subscriber_mapping_activity_tx, _subscriber_mapping_activity_rx) =
-        tokio::sync::mpsc::channel(10);
     let (ban_tx, ban_rx) = tokio::sync::mpsc::channel(10);
     let (enabled_carriers_tx, enabled_carriers_rx) = tokio::sync::mpsc::channel(10);
     let (multiplier_ticket_tx, multiplier_ticket_rx) = tokio::sync::mpsc::channel(10);
@@ -101,17 +98,14 @@ pub async fn setup_mobile_with_verifier<AV: AuthorizationVerifier>(
             FileSinkClient::new(wifi_heartbeat_tx, "noop"),
             FileSinkClient::new(speedtest_tx, "noop"),
             FileSinkClient::new(data_transfer_tx, "noop"),
-            FileSinkClient::new(subscriber_location_tx, "noop"),
             FileSinkClient::new(radio_threshold_tx, "noop"),
             FileSinkClient::new(invalidated_threshold_tx, "noop"),
             FileSinkClient::new(coverage_obj_tx, "noop"),
             FileSinkClient::new(sp_boosted_tx, "noop"),
-            FileSinkClient::new(subscriber_mapping_tx, "test_file_sink"),
             FileSinkClient::new(hex_usage_stat_tx, "hex_usage_test_file_sink"),
             FileSinkClient::new(radio_usage_stat_tx, "radio_usage_test_file_sink"),
             FileSinkClient::new(radio_usage_stat_tx_v2, "radio_usage_test_file_sink_v2"),
             FileSinkClient::new(unique_connections_tx, "noop"),
-            FileSinkClient::new(subscriber_mapping_activity_tx, "noop"),
             FileSinkClient::new(ban_tx, "noop"),
             FileSinkClient::new(enabled_carriers_tx, "enabled_carriers_sink"),
             FileSinkClient::new(multiplier_ticket_tx, "multiplier_ticket_sink"),
@@ -129,7 +123,6 @@ pub async fn setup_mobile_with_verifier<AV: AuthorizationVerifier>(
         socket_addr,
         key_pair,
         token.to_string(),
-        subscriber_mapping_rx,
         hex_usage_stat_rx,
         radio_usage_stat_rx,
         radio_usage_stat_rx_v2,
@@ -148,8 +141,6 @@ pub struct TestClient {
     client: PocMobileClient<Channel>,
     key_pair: Arc<Keypair>,
     authorization: MetadataValue<Ascii>,
-    subscriber_mapping_file_sink_rx:
-        Receiver<file_store::file_sink::Message<SubscriberVerifiedMappingEventIngestReportV1>>,
     hex_usage_stats_file_sink_rx:
         Receiver<file_store::file_sink::Message<HexUsageStatsIngestReportV1>>,
     radio_usage_stats_file_sink_rx:
@@ -171,9 +162,6 @@ impl TestClient {
         socket_addr: SocketAddr,
         key_pair: Keypair,
         api_token: String,
-        subscriber_mapping_file_sink_rx: Receiver<
-            file_store::file_sink::Message<SubscriberVerifiedMappingEventIngestReportV1>,
-        >,
         hex_usage_stats_file_sink_rx: Receiver<
             file_store::file_sink::Message<HexUsageStatsIngestReportV1>,
         >,
@@ -204,7 +192,6 @@ impl TestClient {
             client,
             key_pair: Arc::new(key_pair),
             authorization: format!("Bearer {api_token}").try_into().unwrap(),
-            subscriber_mapping_file_sink_rx,
             hex_usage_stats_file_sink_rx,
             radio_usage_stats_file_sink_rx,
             radio_usage_stats_file_sink_rx_v2,
@@ -249,25 +236,6 @@ impl TestClient {
                 file_store::file_sink::Message::Data(_, data) => Ok(data),
                 file_store::file_sink::Message::Commit(_) => bail!("got Commit"),
                 file_store::file_sink::Message::Rollback(_) => bail!("got Rollback"),
-            },
-            Ok(None) => bail!("got none"),
-            Err(reason) => bail!("got error {reason}"),
-        }
-    }
-
-    pub async fn subscriber_mapping_recv(
-        mut self,
-    ) -> anyhow::Result<SubscriberVerifiedMappingEventIngestReportV1> {
-        match timeout(
-            Duration::from_secs(2),
-            self.subscriber_mapping_file_sink_rx.recv(),
-        )
-        .await
-        {
-            Ok(Some(msg)) => match msg {
-                file_store::file_sink::Message::Commit(_) => bail!("got Commit"),
-                file_store::file_sink::Message::Rollback(_) => bail!("got Rollback"),
-                file_store::file_sink::Message::Data(_, data) => Ok(data),
             },
             Ok(None) => bail!("got none"),
             Err(reason) => bail!("got error {reason}"),
@@ -521,7 +489,7 @@ impl TestClient {
         &mut self,
         subscriber_id: Vec<u8>,
         total_reward_points: u64,
-    ) -> anyhow::Result<SubscriberVerifiedMappingEventResV1> {
+    ) -> Result<SubscriberVerifiedMappingEventResV1, tonic::Status> {
         let mut req = SubscriberVerifiedMappingEventReqV1 {
             subscriber_id,
             total_reward_points,
@@ -529,20 +497,62 @@ impl TestClient {
             carrier_mapping_key: self.key_pair.public_key().to_vec(),
             signature: vec![],
         };
-
         req.signature = self.key_pair.sign(&req.encode_to_vec()).expect("sign");
-
-        let mut request = Request::new(req);
-        let metadata = request.metadata_mut();
-
-        metadata.insert("authorization", self.authorization.clone());
 
         let res = self
             .client
-            .submit_subscriber_verified_mapping_event(request)
+            .submit_subscriber_verified_mapping_event(self.authorized(req))
             .await?;
-
         Ok(res.into_inner())
+    }
+
+    pub async fn submit_subscriber_location(
+        &mut self,
+        subscriber_id: Vec<u8>,
+    ) -> Result<SubscriberLocationRespV1, tonic::Status> {
+        let mut req = SubscriberLocationReqV1 {
+            subscriber_id,
+            timestamp: 0,
+            carrier_pub_key: self.key_pair.public_key().to_vec(),
+            signature: vec![],
+        };
+        req.signature = self.key_pair.sign(&req.encode_to_vec()).expect("sign");
+
+        let res = self
+            .client
+            .submit_subscriber_location(self.authorized(req))
+            .await?;
+        Ok(res.into_inner())
+    }
+
+    pub async fn submit_subscriber_mapping_activity(
+        &mut self,
+        subscriber_id: Vec<u8>,
+    ) -> Result<SubscriberMappingActivityResV1, tonic::Status> {
+        let mut req = SubscriberMappingActivityReqV1 {
+            subscriber_id,
+            discovery_reward_shares: 1,
+            verification_reward_shares: 1,
+            timestamp: 0,
+            carrier_pub_key: self.key_pair.public_key().to_vec(),
+            signature: vec![],
+            reward_override_entity_key: String::new(),
+        };
+        req.signature = self.key_pair.sign(&req.encode_to_vec()).expect("sign");
+
+        let res = self
+            .client
+            .submit_subscriber_mapping_activity(self.authorized(req))
+            .await?;
+        Ok(res.into_inner())
+    }
+
+    fn authorized<T>(&self, req: T) -> Request<T> {
+        let mut request = Request::new(req);
+        request
+            .metadata_mut()
+            .insert("authorization", self.authorization.clone());
+        request
     }
 
     pub async fn submit_hex_usage_req(
