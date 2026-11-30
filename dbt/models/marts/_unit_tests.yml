@@ -597,8 +597,8 @@ unit_tests:
   # window. `offload_eligibility_data_start` puts the first judged moment that
   # window after it; `settled_until` ends the interval. Heartbeats before the
   # interval are history the model reads, not judges. The boundary fixtures
-  # sit exactly on the limits (48 h fix, 300 m, 2 samples, 75 Mbps), since
-  # every limit is inclusive.
+  # sit exactly on the limits (48 h fix, 300 m), since every limit is
+  # inclusive.
 
   - name: eligibility_heartbeat_silence_and_carried_fix
     model: offload_eligibility_history
@@ -608,8 +608,7 @@ unit_tests:
       arrives for 48 h, so at 01-07 02:00 it fails no_heartbeats, and only that:
       had the fix not carried, the 02:00 heartbeat would have opened a low run
       reaching 48 h at the same moment and `location` would be listed too
-      (verified). A fresh heartbeat on 01-08 restores it. No active floor, so no
-      speedtest reason.
+      (verified). A fresh heartbeat on 01-08 restores it.
     overrides:
       macros:
         is_incremental: false
@@ -621,9 +620,6 @@ unit_tests:
       - input: ref('offload_heartbeat_rules')
         rows:
           - {effective_from: "2026-11-16", max_fix_age_hours: 48, max_distance_m: 300, max_hours_below: 48, max_hours_silent: 48}
-      - input: ref('offload_speedtest_floors')
-        rows:
-          - {applies_to: "new", effective_from: "2026-11-17", min_download_mbps: 100, min_upload_mbps: 10, max_latency_ms: 50, min_sample_count: 2}
       - input: ref('mobile_hotspot_assertions')
         rows:
           - {pub_key: "hs_a", asserted_hex: "x", device_type: "WIFI_INDOOR", valid_from: "2026-12-01 00:00:00+00", block: 10, file_ts: 100, record_index: 0}
@@ -633,18 +629,16 @@ unit_tests:
           - {hotspot_pubkey: "hs_a", received_timestamp: "2027-01-05 00:00:00+00", asserted_hex: "x", location_validation_timestamp: "2027-01-04 23:00:00+00", distance_to_asserted: 10}
           - {hotspot_pubkey: "hs_a", received_timestamp: "2027-01-05 02:00:00+00", asserted_hex: "x", location_validation_timestamp: null, distance_to_asserted: null}
           - {hotspot_pubkey: "hs_a", received_timestamp: "2027-01-08 00:00:00+00", asserted_hex: "x", location_validation_timestamp: "2027-01-07 23:00:00+00", distance_to_asserted: 10}
-      - input: ref('speedtest_averages')
-        rows: []
     expect:
       format: sql
       rows: |
-        select 'hs_a' as hotspot_pubkey, timestamp '2027-01-05 01:00:00 UTC' as changed_at, true as eligible, cast(array[] as array(varchar)) as reasons, cast(null as timestamp(6) with time zone) as location_low_since, timestamp '2027-01-05 00:00:00 UTC' as last_heartbeat_at, cast(null as timestamp(6) with time zone) as last_average_at, cast(null as timestamp(6) with time zone) as speedtest_floor_from
+        select 'hs_a' as hotspot_pubkey, timestamp '2027-01-05 01:00:00 UTC' as changed_at, true as eligible, cast(array[] as array(varchar)) as reasons, cast(null as timestamp(6) with time zone) as location_low_since, timestamp '2027-01-05 00:00:00 UTC' as last_heartbeat_at
         union all
-        select 'hs_a' as hotspot_pubkey, timestamp '2027-01-07 02:00:00 UTC' as changed_at, false as eligible, cast(array['no_heartbeats'] as array(varchar)) as reasons, cast(null as timestamp(6) with time zone) as location_low_since, timestamp '2027-01-05 02:00:00 UTC' as last_heartbeat_at, cast(null as timestamp(6) with time zone) as last_average_at, cast(null as timestamp(6) with time zone) as speedtest_floor_from
+        select 'hs_a' as hotspot_pubkey, timestamp '2027-01-07 02:00:00 UTC' as changed_at, false as eligible, cast(array['no_heartbeats'] as array(varchar)) as reasons, cast(null as timestamp(6) with time zone) as location_low_since, timestamp '2027-01-05 02:00:00 UTC' as last_heartbeat_at
         union all
-        select 'hs_a' as hotspot_pubkey, timestamp '2027-01-08 00:00:00 UTC' as changed_at, true as eligible, cast(array[] as array(varchar)) as reasons, cast(null as timestamp(6) with time zone) as location_low_since, timestamp '2027-01-08 00:00:00 UTC' as last_heartbeat_at, cast(null as timestamp(6) with time zone) as last_average_at, cast(null as timestamp(6) with time zone) as speedtest_floor_from
+        select 'hs_a' as hotspot_pubkey, timestamp '2027-01-08 00:00:00 UTC' as changed_at, true as eligible, cast(array[] as array(varchar)) as reasons, cast(null as timestamp(6) with time zone) as location_low_since, timestamp '2027-01-08 00:00:00 UTC' as last_heartbeat_at
         union all
-        select 'hs_z' as hotspot_pubkey, timestamp '2027-01-05 01:00:00 UTC' as changed_at, false as eligible, cast(array['no_heartbeats'] as array(varchar)) as reasons, cast(null as timestamp(6) with time zone) as location_low_since, cast(null as timestamp(6) with time zone) as last_heartbeat_at, cast(null as timestamp(6) with time zone) as last_average_at, cast(null as timestamp(6) with time zone) as speedtest_floor_from
+        select 'hs_z' as hotspot_pubkey, timestamp '2027-01-05 01:00:00 UTC' as changed_at, false as eligible, cast(array['no_heartbeats'] as array(varchar)) as reasons, cast(null as timestamp(6) with time zone) as location_low_since, cast(null as timestamp(6) with time zone) as last_heartbeat_at
   - name: eligibility_location_low_run_and_reassertion
     model: offload_eligibility_history
     description: >
@@ -667,9 +661,6 @@ unit_tests:
       - input: ref('offload_heartbeat_rules')
         rows:
           - {effective_from: "2026-11-16", max_fix_age_hours: 48, max_distance_m: 300, max_hours_below: 48, max_hours_silent: 48}
-      - input: ref('offload_speedtest_floors')
-        rows:
-          - {applies_to: "new", effective_from: "2026-11-17", min_download_mbps: 100, min_upload_mbps: 10, max_latency_ms: 50, min_sample_count: 2}
       - input: ref('mobile_hotspot_assertions')
         rows:
           - {pub_key: "hs_b", asserted_hex: "x", device_type: "WIFI_OUTDOOR", valid_from: "2026-12-01 00:00:00+00", block: 10, file_ts: 100, record_index: 0}
@@ -684,84 +675,16 @@ unit_tests:
           - {hotspot_pubkey: "hs_b", received_timestamp: "2027-01-07 12:00:00+00", asserted_hex: "y", location_validation_timestamp: null, distance_to_asserted: null}
           - {hotspot_pubkey: "hs_b", received_timestamp: "2027-01-08 06:00:00+00", asserted_hex: "y", location_validation_timestamp: null, distance_to_asserted: null}
           - {hotspot_pubkey: "hs_b", received_timestamp: "2027-01-08 12:00:00+00", asserted_hex: "y", location_validation_timestamp: "2027-01-08 11:00:00+00", distance_to_asserted: 300}
-      - input: ref('speedtest_averages')
-        rows: []
     expect:
       format: sql
       rows: |
-        select 'hs_b' as hotspot_pubkey, timestamp '2027-01-05 05:00:00 UTC' as changed_at, true as eligible, cast(array[] as array(varchar)) as reasons, cast(null as timestamp(6) with time zone) as location_low_since, timestamp '2027-01-05 00:00:00 UTC' as last_heartbeat_at, cast(null as timestamp(6) with time zone) as last_average_at, cast(null as timestamp(6) with time zone) as speedtest_floor_from
+        select 'hs_b' as hotspot_pubkey, timestamp '2027-01-05 05:00:00 UTC' as changed_at, true as eligible, cast(array[] as array(varchar)) as reasons, cast(null as timestamp(6) with time zone) as location_low_since, timestamp '2027-01-05 00:00:00 UTC' as last_heartbeat_at
         union all
-        select 'hs_b' as hotspot_pubkey, timestamp '2027-01-06 00:00:00 UTC' as changed_at, true as eligible, cast(array[] as array(varchar)) as reasons, timestamp '2027-01-06 00:00:00 UTC' as location_low_since, timestamp '2027-01-06 00:00:00 UTC' as last_heartbeat_at, cast(null as timestamp(6) with time zone) as last_average_at, cast(null as timestamp(6) with time zone) as speedtest_floor_from
+        select 'hs_b' as hotspot_pubkey, timestamp '2027-01-06 00:00:00 UTC' as changed_at, true as eligible, cast(array[] as array(varchar)) as reasons, timestamp '2027-01-06 00:00:00 UTC' as location_low_since, timestamp '2027-01-06 00:00:00 UTC' as last_heartbeat_at
         union all
-        select 'hs_b' as hotspot_pubkey, timestamp '2027-01-08 00:00:00 UTC' as changed_at, false as eligible, cast(array['location'] as array(varchar)) as reasons, timestamp '2027-01-06 00:00:00 UTC' as location_low_since, timestamp '2027-01-07 12:00:00 UTC' as last_heartbeat_at, cast(null as timestamp(6) with time zone) as last_average_at, cast(null as timestamp(6) with time zone) as speedtest_floor_from
+        select 'hs_b' as hotspot_pubkey, timestamp '2027-01-08 00:00:00 UTC' as changed_at, false as eligible, cast(array['location'] as array(varchar)) as reasons, timestamp '2027-01-06 00:00:00 UTC' as location_low_since, timestamp '2027-01-07 12:00:00 UTC' as last_heartbeat_at
         union all
-        select 'hs_b' as hotspot_pubkey, timestamp '2027-01-08 12:00:00 UTC' as changed_at, true as eligible, cast(array[] as array(varchar)) as reasons, cast(null as timestamp(6) with time zone) as location_low_since, timestamp '2027-01-08 12:00:00 UTC' as last_heartbeat_at, cast(null as timestamp(6) with time zone) as last_average_at, cast(null as timestamp(6) with time zone) as speedtest_floor_from
-  - name: eligibility_speedtest_floors_over_time
-    model: offload_eligibility_history
-    description: >
-      First run, across the March 1 step. hs_c heartbeats every 12 h with fresh
-      fixes, so only speedtests decide. Its 02-24 average is exactly 75 Mbps down,
-      8 Mbps up and 60 ms, the January floor's limits, and passes: floors are
-      inclusive.
-      No average follows within 48 h, so at 02-26 00:00 it fails
-      no_recent_speedtest. The 02-27 00:00 average has one sample, under
-      min_sample_count, so it still fails; the 02-27 12:00 one with exactly two
-      restores it. At 03-01 00:00 the 115 Mbps floor takes effect and its 100
-      Mbps fails below_floor with no new data. At 03-01 12:00 that average is 48
-      h old: no_recent_speedtest replaces below_floor.
-    overrides:
-      macros:
-        is_incremental: false
-      vars:
-        offload_eligibility_rule_hours: {max_fix_age: 48, lookback: 48}
-        offload_eligibility_data_start: "2027-02-20 04:00:00.000000 UTC"
-        offload_eligibility_settled_until: "2027-03-02 12:00:00.000000 UTC"
-    given:
-      - input: ref('offload_heartbeat_rules')
-        rows:
-          - {effective_from: "2026-11-16", max_fix_age_hours: 48, max_distance_m: 300, max_hours_below: 48, max_hours_silent: 48}
-      - input: ref('offload_speedtest_floors')
-        rows:
-          - {applies_to: "new", effective_from: "2026-11-17", min_download_mbps: 100, min_upload_mbps: 10, max_latency_ms: 50, min_sample_count: 2}
-          - {applies_to: "active", effective_from: "2027-01-01", min_download_mbps: 75, min_upload_mbps: 8, max_latency_ms: 60, min_sample_count: 2}
-          - {applies_to: "active", effective_from: "2027-03-01", min_download_mbps: 115, min_upload_mbps: 15, max_latency_ms: 40, min_sample_count: 2}
-      - input: ref('mobile_hotspot_assertions')
-        rows:
-          - {pub_key: "hs_c", asserted_hex: "x", device_type: "WIFI_INDOOR", valid_from: "2026-12-01 00:00:00+00", block: 10, file_ts: 100, record_index: 0}
-      - input: ref('heartbeat_locations')
-        rows:
-          - {hotspot_pubkey: "hs_c", received_timestamp: "2027-02-23 06:00:00+00", asserted_hex: "x", location_validation_timestamp: "2027-02-23 05:00:00+00", distance_to_asserted: 10}
-          - {hotspot_pubkey: "hs_c", received_timestamp: "2027-02-23 18:00:00+00", asserted_hex: "x", location_validation_timestamp: "2027-02-23 17:00:00+00", distance_to_asserted: 10}
-          - {hotspot_pubkey: "hs_c", received_timestamp: "2027-02-24 06:00:00+00", asserted_hex: "x", location_validation_timestamp: "2027-02-24 05:00:00+00", distance_to_asserted: 10}
-          - {hotspot_pubkey: "hs_c", received_timestamp: "2027-02-24 18:00:00+00", asserted_hex: "x", location_validation_timestamp: "2027-02-24 17:00:00+00", distance_to_asserted: 10}
-          - {hotspot_pubkey: "hs_c", received_timestamp: "2027-02-25 06:00:00+00", asserted_hex: "x", location_validation_timestamp: "2027-02-25 05:00:00+00", distance_to_asserted: 10}
-          - {hotspot_pubkey: "hs_c", received_timestamp: "2027-02-25 18:00:00+00", asserted_hex: "x", location_validation_timestamp: "2027-02-25 17:00:00+00", distance_to_asserted: 10}
-          - {hotspot_pubkey: "hs_c", received_timestamp: "2027-02-26 06:00:00+00", asserted_hex: "x", location_validation_timestamp: "2027-02-26 05:00:00+00", distance_to_asserted: 10}
-          - {hotspot_pubkey: "hs_c", received_timestamp: "2027-02-26 18:00:00+00", asserted_hex: "x", location_validation_timestamp: "2027-02-26 17:00:00+00", distance_to_asserted: 10}
-          - {hotspot_pubkey: "hs_c", received_timestamp: "2027-02-27 06:00:00+00", asserted_hex: "x", location_validation_timestamp: "2027-02-27 05:00:00+00", distance_to_asserted: 10}
-          - {hotspot_pubkey: "hs_c", received_timestamp: "2027-02-27 18:00:00+00", asserted_hex: "x", location_validation_timestamp: "2027-02-27 17:00:00+00", distance_to_asserted: 10}
-          - {hotspot_pubkey: "hs_c", received_timestamp: "2027-02-28 06:00:00+00", asserted_hex: "x", location_validation_timestamp: "2027-02-28 05:00:00+00", distance_to_asserted: 10}
-          - {hotspot_pubkey: "hs_c", received_timestamp: "2027-02-28 18:00:00+00", asserted_hex: "x", location_validation_timestamp: "2027-02-28 17:00:00+00", distance_to_asserted: 10}
-          - {hotspot_pubkey: "hs_c", received_timestamp: "2027-03-01 06:00:00+00", asserted_hex: "x", location_validation_timestamp: "2027-03-01 05:00:00+00", distance_to_asserted: 10}
-          - {hotspot_pubkey: "hs_c", received_timestamp: "2027-03-01 18:00:00+00", asserted_hex: "x", location_validation_timestamp: "2027-03-01 17:00:00+00", distance_to_asserted: 10}
-          - {hotspot_pubkey: "hs_c", received_timestamp: "2027-03-02 06:00:00+00", asserted_hex: "x", location_validation_timestamp: "2027-03-02 05:00:00+00", distance_to_asserted: 10}
-      - input: ref('speedtest_averages')
-        rows:
-          - {hotspot_pubkey: "hs_c", timestamp: "2027-02-24 00:00:00+00", sample_count: 4, download_speed_avg_bps: 9375000, upload_speed_avg_bps: 1000000, latency_avg_ms: 60}
-          - {hotspot_pubkey: "hs_c", timestamp: "2027-02-27 00:00:00+00", sample_count: 1, download_speed_avg_bps: 12500000, upload_speed_avg_bps: 1000000, latency_avg_ms: 60}
-          - {hotspot_pubkey: "hs_c", timestamp: "2027-02-27 12:00:00+00", sample_count: 2, download_speed_avg_bps: 12500000, upload_speed_avg_bps: 1000000, latency_avg_ms: 60}
-    expect:
-      format: sql
-      rows: |
-        select 'hs_c' as hotspot_pubkey, timestamp '2027-02-24 05:00:00 UTC' as changed_at, true as eligible, cast(array[] as array(varchar)) as reasons, cast(null as timestamp(6) with time zone) as location_low_since, timestamp '2027-02-23 18:00:00 UTC' as last_heartbeat_at, timestamp '2027-02-24 00:00:00 UTC' as last_average_at, timestamp '2027-01-01 00:00:00 UTC' as speedtest_floor_from
-        union all
-        select 'hs_c' as hotspot_pubkey, timestamp '2027-02-26 00:00:00 UTC' as changed_at, false as eligible, cast(array['no_recent_speedtest'] as array(varchar)) as reasons, cast(null as timestamp(6) with time zone) as location_low_since, timestamp '2027-02-25 18:00:00 UTC' as last_heartbeat_at, cast(null as timestamp(6) with time zone) as last_average_at, timestamp '2027-01-01 00:00:00 UTC' as speedtest_floor_from
-        union all
-        select 'hs_c' as hotspot_pubkey, timestamp '2027-02-27 12:00:00 UTC' as changed_at, true as eligible, cast(array[] as array(varchar)) as reasons, cast(null as timestamp(6) with time zone) as location_low_since, timestamp '2027-02-27 06:00:00 UTC' as last_heartbeat_at, timestamp '2027-02-27 12:00:00 UTC' as last_average_at, timestamp '2027-01-01 00:00:00 UTC' as speedtest_floor_from
-        union all
-        select 'hs_c' as hotspot_pubkey, timestamp '2027-03-01 00:00:00 UTC' as changed_at, false as eligible, cast(array['below_floor'] as array(varchar)) as reasons, cast(null as timestamp(6) with time zone) as location_low_since, timestamp '2027-02-28 18:00:00 UTC' as last_heartbeat_at, timestamp '2027-02-27 12:00:00 UTC' as last_average_at, timestamp '2027-03-01 00:00:00 UTC' as speedtest_floor_from
-        union all
-        select 'hs_c' as hotspot_pubkey, timestamp '2027-03-01 12:00:00 UTC' as changed_at, false as eligible, cast(array['no_recent_speedtest'] as array(varchar)) as reasons, cast(null as timestamp(6) with time zone) as location_low_since, timestamp '2027-03-01 06:00:00 UTC' as last_heartbeat_at, cast(null as timestamp(6) with time zone) as last_average_at, timestamp '2027-03-01 00:00:00 UTC' as speedtest_floor_from
+        select 'hs_b' as hotspot_pubkey, timestamp '2027-01-08 12:00:00 UTC' as changed_at, true as eligible, cast(array[] as array(varchar)) as reasons, cast(null as timestamp(6) with time zone) as location_low_since, timestamp '2027-01-08 12:00:00 UTC' as last_heartbeat_at
   - name: eligibility_appends_only_changes
     model: offload_eligibility_history
     description: >
@@ -787,9 +710,6 @@ unit_tests:
       - input: ref('offload_heartbeat_rules')
         rows:
           - {effective_from: "2026-11-16", max_fix_age_hours: 48, max_distance_m: 300, max_hours_below: 48, max_hours_silent: 48}
-      - input: ref('offload_speedtest_floors')
-        rows:
-          - {applies_to: "new", effective_from: "2026-11-17", min_download_mbps: 100, min_upload_mbps: 10, max_latency_ms: 50, min_sample_count: 2}
       - input: ref('mobile_hotspot_assertions')
         rows:
           - {pub_key: "hs_a", asserted_hex: "x", device_type: "WIFI_INDOOR", valid_from: "2026-12-01 00:00:00+00", block: 10, file_ts: 100, record_index: 0}
@@ -801,22 +721,20 @@ unit_tests:
           - {hotspot_pubkey: "hs_a", received_timestamp: "2027-01-05 00:00:00+00", asserted_hex: "x", location_validation_timestamp: "2027-01-04 23:00:00+00", distance_to_asserted: 10}
           - {hotspot_pubkey: "hs_a", received_timestamp: "2027-01-05 02:00:00+00", asserted_hex: "x", location_validation_timestamp: null, distance_to_asserted: null}
           - {hotspot_pubkey: "hs_a", received_timestamp: "2027-01-08 00:00:00+00", asserted_hex: "x", location_validation_timestamp: "2027-01-07 23:00:00+00", distance_to_asserted: 10}
-      - input: ref('speedtest_averages')
-        rows: []
       - input: this
         format: sql
         rows: |
-          select 'hs_a' as hotspot_pubkey, timestamp '2027-01-05 02:00:00 UTC' as changed_at, true as eligible, cast(array[] as array(varchar)) as reasons, cast(null as timestamp(6) with time zone) as location_low_since, timestamp '2027-01-05 02:00:00 UTC' as last_heartbeat_at, cast(null as timestamp(6) with time zone) as last_average_at, cast(null as timestamp(6) with time zone) as speedtest_floor_from
+          select 'hs_a' as hotspot_pubkey, timestamp '2027-01-05 02:00:00 UTC' as changed_at, true as eligible, cast(array[] as array(varchar)) as reasons, cast(null as timestamp(6) with time zone) as location_low_since, timestamp '2027-01-05 02:00:00 UTC' as last_heartbeat_at
           union all
-          select 'hs_a', timestamp '2027-01-07 02:00:00 UTC', false, cast(array['no_heartbeats'] as array(varchar)), null, timestamp '2027-01-05 02:00:00 UTC', null, null
+          select 'hs_a', timestamp '2027-01-07 02:00:00 UTC', false, cast(array['no_heartbeats'] as array(varchar)), null, timestamp '2027-01-05 02:00:00 UTC'
           union all
-          select 'hs_f', timestamp '2027-01-02 00:00:00 UTC', false, cast(array['no_heartbeats'] as array(varchar)), null, null, null, null
+          select 'hs_f', timestamp '2027-01-02 00:00:00 UTC', false, cast(array['no_heartbeats'] as array(varchar)), null, null
     expect:
       format: sql
       rows: |
-        select 'hs_a' as hotspot_pubkey, timestamp '2027-01-08 00:00:00 UTC' as changed_at, true as eligible, cast(array[] as array(varchar)) as reasons, cast(null as timestamp(6) with time zone) as location_low_since, timestamp '2027-01-08 00:00:00 UTC' as last_heartbeat_at, cast(null as timestamp(6) with time zone) as last_average_at, cast(null as timestamp(6) with time zone) as speedtest_floor_from
+        select 'hs_a' as hotspot_pubkey, timestamp '2027-01-08 00:00:00 UTC' as changed_at, true as eligible, cast(array[] as array(varchar)) as reasons, cast(null as timestamp(6) with time zone) as location_low_since, timestamp '2027-01-08 00:00:00 UTC' as last_heartbeat_at
         union all
-        select 'hs_d' as hotspot_pubkey, timestamp '2027-01-08 00:00:00 UTC' as changed_at, false as eligible, cast(array['no_heartbeats'] as array(varchar)) as reasons, cast(null as timestamp(6) with time zone) as location_low_since, cast(null as timestamp(6) with time zone) as last_heartbeat_at, cast(null as timestamp(6) with time zone) as last_average_at, cast(null as timestamp(6) with time zone) as speedtest_floor_from
+        select 'hs_d' as hotspot_pubkey, timestamp '2027-01-08 00:00:00 UTC' as changed_at, false as eligible, cast(array['no_heartbeats'] as array(varchar)) as reasons, cast(null as timestamp(6) with time zone) as location_low_since, cast(null as timestamp(6) with time zone) as last_heartbeat_at
 
   - name: eligibility_state_outlives_the_window
     model: offload_eligibility_history
@@ -842,9 +760,6 @@ unit_tests:
       - input: ref('offload_heartbeat_rules')
         rows:
           - {effective_from: "2026-11-16", max_fix_age_hours: 48, max_distance_m: 300, max_hours_below: 48, max_hours_silent: 48}
-      - input: ref('offload_speedtest_floors')
-        rows:
-          - {applies_to: "new", effective_from: "2026-11-17", min_download_mbps: 100, min_upload_mbps: 10, max_latency_ms: 50, min_sample_count: 2}
       - input: ref('mobile_hotspot_assertions')
         rows:
           - {pub_key: "hs_g", asserted_hex: "x", device_type: "WIFI_INDOOR", valid_from: "2026-12-01 00:00:00+00", block: 10, file_ts: 100, record_index: 0}
@@ -852,18 +767,16 @@ unit_tests:
       - input: ref('heartbeat_locations')
         rows:
           - {hotspot_pubkey: "hs_h", received_timestamp: "2027-01-08 06:00:00+00", asserted_hex: "x", location_validation_timestamp: null, distance_to_asserted: null}
-      - input: ref('speedtest_averages')
-        rows: []
       - input: this
         format: sql
         rows: |
-          select 'hs_g' as hotspot_pubkey, timestamp '2027-01-03 00:00:00 UTC' as changed_at, false as eligible, cast(array['no_heartbeats', 'location'] as array(varchar)) as reasons, timestamp '2026-12-30 00:00:00 UTC' as location_low_since, timestamp '2027-01-01 00:00:00 UTC' as last_heartbeat_at, cast(null as timestamp(6) with time zone) as last_average_at, cast(null as timestamp(6) with time zone) as speedtest_floor_from
+          select 'hs_g' as hotspot_pubkey, timestamp '2027-01-03 00:00:00 UTC' as changed_at, false as eligible, cast(array['no_heartbeats', 'location'] as array(varchar)) as reasons, timestamp '2026-12-30 00:00:00 UTC' as location_low_since, timestamp '2027-01-01 00:00:00 UTC' as last_heartbeat_at
           union all
-          select 'hs_h' as hotspot_pubkey, timestamp '2027-01-03 00:00:00 UTC' as changed_at, false as eligible, cast(array['no_heartbeats', 'location'] as array(varchar)) as reasons, timestamp '2026-12-30 00:00:00 UTC' as location_low_since, timestamp '2027-01-01 00:00:00 UTC' as last_heartbeat_at, cast(null as timestamp(6) with time zone) as last_average_at, cast(null as timestamp(6) with time zone) as speedtest_floor_from
+          select 'hs_h' as hotspot_pubkey, timestamp '2027-01-03 00:00:00 UTC' as changed_at, false as eligible, cast(array['no_heartbeats', 'location'] as array(varchar)) as reasons, timestamp '2026-12-30 00:00:00 UTC' as location_low_since, timestamp '2027-01-01 00:00:00 UTC' as last_heartbeat_at
     expect:
       format: sql
       rows: |
-        select 'hs_h' as hotspot_pubkey, timestamp '2027-01-08 06:00:00 UTC' as changed_at, false as eligible, cast(array['location'] as array(varchar)) as reasons, timestamp '2026-12-30 00:00:00 UTC' as location_low_since, timestamp '2027-01-08 06:00:00 UTC' as last_heartbeat_at, cast(null as timestamp(6) with time zone) as last_average_at, cast(null as timestamp(6) with time zone) as speedtest_floor_from
+        select 'hs_h' as hotspot_pubkey, timestamp '2027-01-08 06:00:00 UTC' as changed_at, false as eligible, cast(array['location'] as array(varchar)) as reasons, timestamp '2026-12-30 00:00:00 UTC' as location_low_since, timestamp '2027-01-08 06:00:00 UTC' as last_heartbeat_at
 
   - name: eligibility_rule_change_moves_limits
     model: offload_eligibility_history
@@ -887,9 +800,6 @@ unit_tests:
         rows:
           - {effective_from: "2026-11-16", max_fix_age_hours: 48, max_distance_m: 300, max_hours_below: 48, max_hours_silent: 48}
           - {effective_from: "2027-01-07", max_fix_age_hours: 48, max_distance_m: 300, max_hours_below: 48, max_hours_silent: 24}
-      - input: ref('offload_speedtest_floors')
-        rows:
-          - {applies_to: "new", effective_from: "2026-11-17", min_download_mbps: 100, min_upload_mbps: 10, max_latency_ms: 50, min_sample_count: 2}
       - input: ref('mobile_hotspot_assertions')
         rows:
           - {pub_key: "hs_a", asserted_hex: "x", device_type: "WIFI_INDOOR", valid_from: "2026-12-01 00:00:00+00", block: 10, file_ts: 100, record_index: 0}
@@ -897,14 +807,12 @@ unit_tests:
         rows:
           - {hotspot_pubkey: "hs_a", received_timestamp: "2027-01-05 00:00:00+00", asserted_hex: "x", location_validation_timestamp: "2027-01-04 20:00:00+00", distance_to_asserted: 10}
           - {hotspot_pubkey: "hs_a", received_timestamp: "2027-01-06 20:00:00+00", asserted_hex: "x", location_validation_timestamp: null, distance_to_asserted: null}
-      - input: ref('speedtest_averages')
-        rows: []
     expect:
       format: sql
       rows: |
-        select 'hs_a' as hotspot_pubkey, timestamp '2027-01-05 01:00:00 UTC' as changed_at, true as eligible, cast(array[] as array(varchar)) as reasons, cast(null as timestamp(6) with time zone) as location_low_since, timestamp '2027-01-05 00:00:00 UTC' as last_heartbeat_at, cast(null as timestamp(6) with time zone) as last_average_at, cast(null as timestamp(6) with time zone) as speedtest_floor_from
+        select 'hs_a' as hotspot_pubkey, timestamp '2027-01-05 01:00:00 UTC' as changed_at, true as eligible, cast(array[] as array(varchar)) as reasons, cast(null as timestamp(6) with time zone) as location_low_since, timestamp '2027-01-05 00:00:00 UTC' as last_heartbeat_at
         union all
-        select 'hs_a' as hotspot_pubkey, timestamp '2027-01-07 20:00:00 UTC' as changed_at, false as eligible, cast(array['no_heartbeats'] as array(varchar)) as reasons, cast(null as timestamp(6) with time zone) as location_low_since, timestamp '2027-01-06 20:00:00 UTC' as last_heartbeat_at, cast(null as timestamp(6) with time zone) as last_average_at, cast(null as timestamp(6) with time zone) as speedtest_floor_from
+        select 'hs_a' as hotspot_pubkey, timestamp '2027-01-07 20:00:00 UTC' as changed_at, false as eligible, cast(array['no_heartbeats'] as array(varchar)) as reasons, cast(null as timestamp(6) with time zone) as location_low_since, timestamp '2027-01-06 20:00:00 UTC' as last_heartbeat_at
 
   - name: eligibility_fixes_before_the_window
     model: offload_eligibility_history
@@ -929,9 +837,6 @@ unit_tests:
       - input: ref('offload_heartbeat_rules')
         rows:
           - {effective_from: "2026-11-16", max_fix_age_hours: 48, max_distance_m: 300, max_hours_below: 48, max_hours_silent: 48}
-      - input: ref('offload_speedtest_floors')
-        rows:
-          - {applies_to: "new", effective_from: "2026-11-17", min_download_mbps: 100, min_upload_mbps: 10, max_latency_ms: 50, min_sample_count: 2}
       - input: ref('mobile_hotspot_assertions')
         rows:
           - {pub_key: "hs_m", asserted_hex: "x", device_type: "WIFI_INDOOR", valid_from: "2026-12-01 00:00:00+00", block: 10, file_ts: 100, record_index: 0}
@@ -941,22 +846,20 @@ unit_tests:
           - {hotspot_pubkey: "hs_m", received_timestamp: "2027-01-03 21:30:00+00", asserted_hex: "x", location_validation_timestamp: "2027-01-03 21:30:00+00", distance_to_asserted: 10}
           - {hotspot_pubkey: "hs_m", received_timestamp: "2027-01-04 00:00:00+00", asserted_hex: "x", location_validation_timestamp: null, distance_to_asserted: null}
           - {hotspot_pubkey: "hs_m", received_timestamp: "2027-01-08 06:00:00+00", asserted_hex: "x", location_validation_timestamp: null, distance_to_asserted: null}
-      - input: ref('speedtest_averages')
-        rows: []
       - input: this
         format: sql
         rows: |
-          select 'hs_m' as hotspot_pubkey, timestamp '2026-12-29 01:00:00 UTC' as changed_at, false as eligible, cast(array['no_heartbeats'] as array(varchar)) as reasons, cast(null as timestamp(6) with time zone) as location_low_since, cast(null as timestamp(6) with time zone) as last_heartbeat_at, cast(null as timestamp(6) with time zone) as last_average_at, cast(null as timestamp(6) with time zone) as speedtest_floor_from
+          select 'hs_m' as hotspot_pubkey, timestamp '2026-12-29 01:00:00 UTC' as changed_at, false as eligible, cast(array['no_heartbeats'] as array(varchar)) as reasons, cast(null as timestamp(6) with time zone) as location_low_since, cast(null as timestamp(6) with time zone) as last_heartbeat_at
           union all
-          select 'hs_m', timestamp '2027-01-03 21:30:00 UTC', true, cast(array[] as array(varchar)), null, timestamp '2027-01-03 21:30:00 UTC', null, null
+          select 'hs_m', timestamp '2027-01-03 21:30:00 UTC', true, cast(array[] as array(varchar)), null, timestamp '2027-01-03 21:30:00 UTC'
           union all
-          select 'hs_m', timestamp '2027-01-06 00:00:00 UTC', false, cast(array['no_heartbeats'] as array(varchar)), null, timestamp '2027-01-04 00:00:00 UTC', null, null
+          select 'hs_m', timestamp '2027-01-06 00:00:00 UTC', false, cast(array['no_heartbeats'] as array(varchar)), null, timestamp '2027-01-04 00:00:00 UTC'
           union all
-          select 'hs_n', timestamp '2027-01-08 00:00:00 UTC', false, cast(array['no_heartbeats'] as array(varchar)), null, null, null, null
+          select 'hs_n', timestamp '2027-01-08 00:00:00 UTC', false, cast(array['no_heartbeats'] as array(varchar)), null, null
     expect:
       format: sql
       rows: |
-        select 'hs_m' as hotspot_pubkey, timestamp '2027-01-08 06:00:00 UTC' as changed_at, true as eligible, cast(array[] as array(varchar)) as reasons, timestamp '2027-01-08 06:00:00 UTC' as location_low_since, timestamp '2027-01-08 06:00:00 UTC' as last_heartbeat_at, cast(null as timestamp(6) with time zone) as last_average_at, cast(null as timestamp(6) with time zone) as speedtest_floor_from
+        select 'hs_m' as hotspot_pubkey, timestamp '2027-01-08 06:00:00 UTC' as changed_at, true as eligible, cast(array[] as array(varchar)) as reasons, timestamp '2027-01-08 06:00:00 UTC' as location_low_since, timestamp '2027-01-08 06:00:00 UTC' as last_heartbeat_at
 
   - name: eligibility_window_follows_the_rules
     model: offload_eligibility_history
@@ -978,9 +881,6 @@ unit_tests:
       - input: ref('offload_heartbeat_rules')
         rows:
           - {effective_from: "2026-11-16", max_fix_age_hours: 48, max_distance_m: 300, max_hours_below: 48, max_hours_silent: 120}
-      - input: ref('offload_speedtest_floors')
-        rows:
-          - {applies_to: "new", effective_from: "2026-11-17", min_download_mbps: 100, min_upload_mbps: 10, max_latency_ms: 50, min_sample_count: 2}
       - input: ref('mobile_hotspot_assertions')
         rows:
           - {pub_key: "hs_s", asserted_hex: "x", device_type: "WIFI_INDOOR", valid_from: "2026-12-01 00:00:00+00", block: 10, file_ts: 100, record_index: 0}
@@ -988,18 +888,16 @@ unit_tests:
       - input: ref('heartbeat_locations')
         rows:
           - {hotspot_pubkey: "hs_s", received_timestamp: "2027-01-03 20:00:00+00", asserted_hex: "x", location_validation_timestamp: "2027-01-03 19:00:00+00", distance_to_asserted: 10}
-      - input: ref('speedtest_averages')
-        rows: []
       - input: this
         format: sql
         rows: |
-          select 'hs_s' as hotspot_pubkey, timestamp '2027-01-03 20:00:00 UTC' as changed_at, true as eligible, cast(array[] as array(varchar)) as reasons, cast(null as timestamp(6) with time zone) as location_low_since, timestamp '2027-01-03 20:00:00 UTC' as last_heartbeat_at, cast(null as timestamp(6) with time zone) as last_average_at, cast(null as timestamp(6) with time zone) as speedtest_floor_from
+          select 'hs_s' as hotspot_pubkey, timestamp '2027-01-03 20:00:00 UTC' as changed_at, true as eligible, cast(array[] as array(varchar)) as reasons, cast(null as timestamp(6) with time zone) as location_low_since, timestamp '2027-01-03 20:00:00 UTC' as last_heartbeat_at
           union all
-          select 'hs_n', timestamp '2027-01-08 00:00:00 UTC', false, cast(array['no_heartbeats'] as array(varchar)), null, null, null, null
+          select 'hs_n', timestamp '2027-01-08 00:00:00 UTC', false, cast(array['no_heartbeats'] as array(varchar)), null, null
     expect:
       format: sql
       rows: |
-        select 'hs_s' as hotspot_pubkey, timestamp '2027-01-08 20:00:00 UTC' as changed_at, false as eligible, cast(array['no_heartbeats'] as array(varchar)) as reasons, cast(null as timestamp(6) with time zone) as location_low_since, timestamp '2027-01-03 20:00:00 UTC' as last_heartbeat_at, cast(null as timestamp(6) with time zone) as last_average_at, cast(null as timestamp(6) with time zone) as speedtest_floor_from
+        select 'hs_s' as hotspot_pubkey, timestamp '2027-01-08 20:00:00 UTC' as changed_at, false as eligible, cast(array['no_heartbeats'] as array(varchar)) as reasons, cast(null as timestamp(6) with time zone) as location_low_since, timestamp '2027-01-03 20:00:00 UTC' as last_heartbeat_at
 
   - name: eligibility_coverage_changes
     model: offload_eligibility_history
@@ -1026,9 +924,6 @@ unit_tests:
       - input: ref('offload_heartbeat_rules')
         rows:
           - {effective_from: "2026-11-16", max_fix_age_hours: 48, max_distance_m: 300, max_hours_below: 48, max_hours_silent: 48}
-      - input: ref('offload_speedtest_floors')
-        rows:
-          - {applies_to: "new", effective_from: "2026-11-17", min_download_mbps: 100, min_upload_mbps: 10, max_latency_ms: 50, min_sample_count: 2}
       - input: ref('mobile_hotspot_assertions')
         rows:
           - {pub_key: "hs_l", asserted_hex: "l", device_type: "WIFI_INDOOR", valid_from: "2027-01-06 00:00:00+00", block: 20, file_ts: 200, record_index: 0}
@@ -1043,27 +938,25 @@ unit_tests:
       - input: ref('heartbeat_locations')
         rows:
           - {hotspot_pubkey: "hs_j", received_timestamp: "2027-01-08 00:00:00+00", asserted_hex: "y", location_validation_timestamp: "2027-01-07 23:00:00+00", distance_to_asserted: 10}
-      - input: ref('speedtest_averages')
-        rows: []
       - input: this
         format: sql
         rows: |
-          select 'hs_k' as hotspot_pubkey, timestamp '2027-01-03 00:00:00 UTC' as changed_at, false as eligible, cast(array['no_heartbeats'] as array(varchar)) as reasons, cast(null as timestamp(6) with time zone) as location_low_since, timestamp '2027-01-01 00:00:00 UTC' as last_heartbeat_at, cast(null as timestamp(6) with time zone) as last_average_at, cast(null as timestamp(6) with time zone) as speedtest_floor_from
+          select 'hs_k' as hotspot_pubkey, timestamp '2027-01-03 00:00:00 UTC' as changed_at, false as eligible, cast(array['no_heartbeats'] as array(varchar)) as reasons, cast(null as timestamp(6) with time zone) as location_low_since, timestamp '2027-01-01 00:00:00 UTC' as last_heartbeat_at
           union all
-          select 'hs_i', timestamp '2027-01-05 05:00:00 UTC', false, cast(array['no_heartbeats'] as array(varchar)), null, null, null, null
+          select 'hs_i', timestamp '2027-01-05 05:00:00 UTC', false, cast(array['no_heartbeats'] as array(varchar)), null, null
           union all
-          select 'hs_u', timestamp '2027-01-07 02:00:00 UTC', false, cast(array['not_covered'] as array(varchar)), null, null, null, null
+          select 'hs_u', timestamp '2027-01-07 02:00:00 UTC', false, cast(array['not_covered'] as array(varchar)), null, null
           union all
-          select 'hs_j', timestamp '2027-01-02 00:00:00 UTC', false, cast(array['not_covered'] as array(varchar)), null, null, null, null
+          select 'hs_j', timestamp '2027-01-02 00:00:00 UTC', false, cast(array['not_covered'] as array(varchar)), null, null
     expect:
       format: sql
       rows: |
-        select 'hs_l' as hotspot_pubkey, timestamp '2027-01-07 02:00:00.001 UTC' as changed_at, false as eligible, cast(array['no_heartbeats'] as array(varchar)) as reasons, cast(null as timestamp(6) with time zone) as location_low_since, cast(null as timestamp(6) with time zone) as last_heartbeat_at, cast(null as timestamp(6) with time zone) as last_average_at, cast(null as timestamp(6) with time zone) as speedtest_floor_from
+        select 'hs_l' as hotspot_pubkey, timestamp '2027-01-07 02:00:00.001 UTC' as changed_at, false as eligible, cast(array['no_heartbeats'] as array(varchar)) as reasons, cast(null as timestamp(6) with time zone) as location_low_since, cast(null as timestamp(6) with time zone) as last_heartbeat_at
         union all
-        select 'hs_k', timestamp '2027-01-08 00:00:00 UTC', false, cast(array['not_covered'] as array(varchar)), null, timestamp '2027-01-01 00:00:00 UTC', null, null
+        select 'hs_k', timestamp '2027-01-08 00:00:00 UTC', false, cast(array['not_covered'] as array(varchar)), null, timestamp '2027-01-01 00:00:00 UTC'
         union all
-        select 'hs_i', timestamp '2027-01-07 02:00:00.001 UTC', false, cast(array['not_covered'] as array(varchar)), null, null, null, null
+        select 'hs_i', timestamp '2027-01-07 02:00:00.001 UTC', false, cast(array['not_covered'] as array(varchar)), null, null
         union all
-        select 'hs_j', timestamp '2027-01-07 12:00:00 UTC', false, cast(array['no_heartbeats'] as array(varchar)), null, null, null, null
+        select 'hs_j', timestamp '2027-01-07 12:00:00 UTC', false, cast(array['no_heartbeats'] as array(varchar)), null, null
         union all
-        select 'hs_j', timestamp '2027-01-08 00:00:00 UTC', true, cast(array[] as array(varchar)), null, timestamp '2027-01-08 00:00:00 UTC', null, null
+        select 'hs_j', timestamp '2027-01-08 00:00:00 UTC', true, cast(array[] as array(varchar)), null, timestamp '2027-01-08 00:00:00 UTC'

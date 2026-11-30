@@ -27,25 +27,19 @@
 --                        `max_fix_age_hours` old and within `max_distance_m` of
 --                        the asserted location. Time without heartbeats counts:
 --                        only a passing heartbeat ends a low run.
---   no_recent_speedtest  no speedtest average in the 48 hours before t
---                        (`speedtest_average_window_hours`), or one built from
---                        fewer than `min_sample_count` speedtests.
---   below_floor          the latest average misses the speedtest floor in
---                        effect at t: download or upload below it, or latency
---                        above it. Floors are inclusive.
 --   not_covered          the hotspot is no longer an asserted wifi hotspot
 --                        (see WHO). Always alone.
 --
--- The thresholds come from the seeds `offload_heartbeat_rules` and
--- `offload_speedtest_floors` (`applies_to = 'active'`), each row in effect from
--- 00:00 UTC on its `effective_from` until the next. A moment is judged by the
--- rules in effect then; a heartbeat's fix age and distance by the rules in
--- effect when it arrived. Before the first active floor no speedtest reason
--- applies, and at present there is none: speedtests are paused as an
--- eligibility rule until an `active` row is added again. A run fails rather
--- than judge with an empty rules table: `dbt seed` reloads a seed by dropping
--- and refilling it, and a run caught in between would otherwise append rows
--- judged without the speedtest floors.
+-- The thresholds come from the seed `offload_heartbeat_rules`, each row in
+-- effect from 00:00 UTC on its `effective_from` until the next. A moment is
+-- judged by the rules in effect then; a heartbeat's fix age and distance by the
+-- rules in effect when it arrived. A run fails rather than judge with an empty
+-- rules table: `dbt seed` reloads a seed by dropping and refilling it, and a
+-- run caught in between would otherwise judge with no rules at all.
+--
+-- Speedtests are not an eligibility rule. They were (a minimum average speed
+-- and latency, from an `offload_speedtest_floors` seed) and were taken out
+-- before any floor took effect; see git history to bring them back.
 --
 -- WHO. Every hotspot whose current assertion is WIFI_INDOOR or WIFI_OUTDOOR
 -- with an asserted cell, from `chain.mobile_hotspot_assertions`. A hotspot that
@@ -63,18 +57,18 @@
 -- `heartbeat_locations` records the cell, not the assertion period.
 --
 -- STATUS CHANGES BETWEEN DATA POINTS. A hotspot can start failing with no new
--- row arriving: silence runs out, a low run reaches its limit, an average gets
--- too old, or a rule takes effect. So each hotspot is judged at its data points
+-- row arriving: silence runs out, a low run reaches its limit, or a rule takes
+-- effect. So each hotspot is judged at its data points
 -- AND at those moments, each limit computed under every rule row it could fall
 -- under (a limit is only a moment if it lands while that row is in effect).
 --
 -- APPEND-ONLY, SO THE TABLE CAN BE STREAMED. Each run judges the interval
 -- (watermark, settled_until] and appends only changes:
 --
---   * `settled_until` is where both inputs are complete: the newer input is cut
---     back to the older. For heartbeats that is the newest heartbeat location,
---     complete because `heartbeat_locations` waits an hour after ingest
---     (`heartbeat_locations_settle_minutes`), longer than ingest's commit skew.
+--   * `settled_until` is where the input is complete: the newest heartbeat
+--     location, complete because `heartbeat_locations` waits an hour after
+--     ingest (`heartbeat_locations_settle_minutes`), longer than ingest's
+--     commit skew.
 --   * The watermark is this table's newest `changed_at`. Moments between it and
 --     the previous run's `settled_until` are judged again; inputs are
 --     append-only, so they give the same answer and write nothing.
@@ -83,7 +77,6 @@
 --     longest silence or low-run limit in the rules, plus an hour (97 hours
 --     with today's rules). Their fixes are read from a further fix age back,
 --     so every heartbeat it judges sees the fix it would see in one long run.
---     Speedtest averages are read from 49 hours before the watermark.
 --   * What the window cannot hold, each hotspot's latest written row carries:
 --     rows are written when a low run starts or ends, not only when reasons
 --     change, so the latest row knows whether a low run is open and since
@@ -98,9 +91,8 @@
 -- WHAT DEPENDS ON RUN TIMING. Changes that only become known after the moment
 -- they belong to was judged are recorded at the start of the next run's
 -- interval (one millisecond after the watermark), not at their own time: a
--- hotspot whose assertion reaches the assertions table late, a hotspot leaving
--- or rejoining coverage likewise, and a speedtest average that arrives late
--- (its moment's row stands). A rebuild from scratch would place them at their
+-- hotspot whose assertion reaches the assertions table late, and a hotspot
+-- leaving or rejoining coverage likewise. A rebuild from scratch would place them at their
 -- own time, and leaves out hotspots no longer covered.
 --
 -- COST. Trino inlines a CTE at every reference, so each input is read once:
@@ -109,12 +101,9 @@
 --
 -- The watermark, `settled_until`, the first heartbeat and the rules' longest
 -- limits are read once at compile time, the first three from Iceberg metadata
--- as in `speedtest_averages`. Unit tests set `offload_eligibility_watermark`,
+-- (`$partitions`). Unit tests set `offload_eligibility_watermark`,
 -- `offload_eligibility_settled_until`, `offload_eligibility_data_start` and
 -- `offload_eligibility_rule_hours` instead.
-
-{%- set window_hours = var('speedtest_average_window_hours') -%}
-{%- set speedtest_history_hours = window_hours + 1 -%}
 
 {#- The rules' longest fix age, and longest silence or low-run limit, size the
     window. Read from the seed so a new rule row can't silently outgrow it. -#}
@@ -139,12 +128,10 @@
 
 {%- set ts = 'timestamp(6) with time zone' -%}
 {%- set heartbeat_state = 'row(passes boolean, low_since ' ~ ts ~ ')' -%}
-{%- set average_state = 'row(at ' ~ ts ~ ', sample_count bigint, download_bps bigint, upload_bps bigint, latency_ms bigint)' -%}
-{%- set event = 'row(at ' ~ ts ~ ', heartbeat_at ' ~ ts ~ ', heartbeat ' ~ heartbeat_state ~ ', average ' ~ average_state ~ ')' -%}
+{%- set event = 'row(at ' ~ ts ~ ', heartbeat_at ' ~ ts ~ ', heartbeat ' ~ heartbeat_state ~ ')' -%}
 {%- set status = 'row(reasons array(varchar), location_low_since ' ~ ts ~ ')' -%}
 
 {%- set locations = ref('heartbeat_locations') -%}
-{%- set averages = ref('speedtest_averages') -%}
 
 {%- set watermark = none -%}
 {%- if is_incremental() -%}
@@ -163,21 +150,9 @@
 {%- if execute and (settled_until is none or data_start is none) -%}
   {%- set bounds_query -%}
     select
-      cast(
-        case
-          when s.newest is null then h.newest
-          else least(h.newest, s.newest)
-        end as varchar
-      ),
-      cast(h.oldest as varchar)
-    from (
-      select max(data.received_timestamp.max) as newest, min(data.received_timestamp.min) as oldest
-      from {{ locations.database }}.{{ locations.schema }}."{{ locations.identifier }}$partitions"
-    ) as h
-    cross join (
-      select max(data."timestamp".max) as newest
-      from {{ averages.database }}.{{ averages.schema }}."{{ averages.identifier }}$partitions"
-    ) as s
+      cast(max(data.received_timestamp.max) as varchar),
+      cast(min(data.received_timestamp.min) as varchar)
+    from {{ locations.database }}.{{ locations.schema }}."{{ locations.identifier }}$partitions"
   {%- endset -%}
   {%- set bounds = run_query(bounds_query) -%}
   {%- if settled_until is none -%}
@@ -236,32 +211,16 @@ rule_list as (
 
 ),
 
-floors as (
-
-    select
-        with_timezone(cast(effective_from as timestamp(6)), 'UTC') as valid_from,
-        lead(with_timezone(cast(effective_from as timestamp(6)), 'UTC'))
-            over (order by effective_from) as valid_to,
-        min_download_mbps * 125000 as min_download_bps,
-        min_upload_mbps * 125000 as min_upload_bps,
-        max_latency_ms,
-        min_sample_count
-    from {{ ref('offload_speedtest_floors') }}
-    where applies_to = 'active'
-
-),
-
 rules_present as (
 
     -- `dbt seed` drops a seed's table, recreates it and refills it. A run that
-    -- reads one in between sees no rows; fail rather than judge without them.
+    -- reads it in between sees no rows; fail rather than judge without them.
     -- Every judgement joins this, so no row is written unless it held.
     select
         case
             when (select count(*) from {{ ref('offload_heartbeat_rules') }}) > 0
-                and (select count(*) from {{ ref('offload_speedtest_floors') }}) > 0
                 then true
-            else fail('offload eligibility rules tables are empty (a dbt seed reload in progress?)')
+            else fail('offload_heartbeat_rules is empty (a dbt seed reload in progress?)')
         end as ok
 
 ),
@@ -421,13 +380,13 @@ heartbeat_events as (
     -- Per heartbeat: the heartbeat itself; silence running out under each rule
     -- when no heartbeat follows in time; and, for a run's first failure in the
     -- window, the run reaching its limit under each rule.
-    select l.hotspot_pubkey, e.at, e.heartbeat_at, e.heartbeat, e.average
+    select l.hotspot_pubkey, e.at, e.heartbeat_at, e.heartbeat
     from low_runs as l
     cross join rule_list
     cross join unnest(
         concat(
             array[
-                cast(row(l.at, l.at, cast(row(l.passes, l.low_since) as {{ heartbeat_state }}), null) as {{ event }})
+                cast(row(l.at, l.at, cast(row(l.passes, l.low_since) as {{ heartbeat_state }})) as {{ event }})
             ],
             filter(
                 transform(
@@ -436,7 +395,7 @@ heartbeat_events as (
                         when (l.next_at is null or l.next_at > l.at + rule.max_hours_silent * interval '1' hour)
                             and l.at + rule.max_hours_silent * interval '1' hour >= rule.valid_from
                             and (rule.valid_to is null or l.at + rule.max_hours_silent * interval '1' hour < rule.valid_to)
-                            then cast(row(l.at + rule.max_hours_silent * interval '1' hour, null, null, null) as {{ event }})
+                            then cast(row(l.at + rule.max_hours_silent * interval '1' hour, null, null) as {{ event }})
                     end
                 ),
                 deadline -> deadline is not null
@@ -448,51 +407,13 @@ heartbeat_events as (
                         when l.starts_run
                             and l.low_since + rule.max_hours_below * interval '1' hour >= rule.valid_from
                             and (rule.valid_to is null or l.low_since + rule.max_hours_below * interval '1' hour < rule.valid_to)
-                            then cast(row(l.low_since + rule.max_hours_below * interval '1' hour, null, null, null) as {{ event }})
+                            then cast(row(l.low_since + rule.max_hours_below * interval '1' hour, null, null) as {{ event }})
                     end
                 ),
                 deadline -> deadline is not null
             )
         )
-    ) as e (at, heartbeat_at, heartbeat, average)
-
-),
-
-average_events as (
-
-    -- Per average: the average itself, and it getting too old when no average
-    -- follows in time.
-    select a.hotspot_pubkey, e.at, e.heartbeat_at, e.heartbeat, e.average
-    from (
-        select
-            s.hotspot_pubkey,
-            s."timestamp" as at,
-            cast(
-                row(s."timestamp", s.sample_count, s.download_speed_avg_bps, s.upload_speed_avg_bps, s.latency_avg_ms)
-                as {{ average_state }}
-            ) as average,
-            lead(s."timestamp") over (partition by s.hotspot_pubkey order by s."timestamp") as next_at
-        from {{ averages }} as s
-        inner join hotspots as h
-            on s.hotspot_pubkey = h.hotspot_pubkey
-        where
-            {%- if has_zone %}
-            s."timestamp" >= {{ zone_start }} - interval '{{ speedtest_history_hours }}' hour
-            and s."timestamp" <= {{ zone_end }}
-            {%- else %}
-            false
-            {%- endif %}
-    ) as a
-    cross join unnest(
-        array[
-            cast(row(a.at, null, null, a.average) as {{ event }}),
-            case
-                when a.next_at is null or a.next_at > a.at + interval '{{ window_hours }}' hour
-                    then cast(row(a.at + interval '{{ window_hours }}' hour, null, null, null) as {{ event }})
-            end
-        ]
-    ) as e (at, heartbeat_at, heartbeat, average)
-    where e.at is not null
+    ) as e (at, heartbeat_at, heartbeat)
 
 ),
 
@@ -506,7 +427,7 @@ carried_in as (
     -- under every rule row. A `not_covered` row carries no low run, so a
     -- hotspot back in coverage starts clean. Deadlines a later heartbeat
     -- overtakes are judged and change nothing.
-    select w.hotspot_pubkey, e.at, e.heartbeat_at, e.heartbeat, e.average
+    select w.hotspot_pubkey, e.at, e.heartbeat_at, e.heartbeat
     from written as w
     inner join hotspots as h
         on w.hotspot_pubkey = h.hotspot_pubkey
@@ -521,8 +442,7 @@ carried_in as (
                         case
                             when w.last_heartbeat_at is not null
                                 then cast(row(w.status.location_low_since is null, w.status.location_low_since) as {{ heartbeat_state }})
-                        end,
-                        null
+                        end
                     ) as {{ event }}
                 )
             ],
@@ -532,7 +452,7 @@ carried_in as (
                     rule -> case
                         when w.last_heartbeat_at + rule.max_hours_silent * interval '1' hour >= rule.valid_from
                             and (rule.valid_to is null or w.last_heartbeat_at + rule.max_hours_silent * interval '1' hour < rule.valid_to)
-                            then cast(row(w.last_heartbeat_at + rule.max_hours_silent * interval '1' hour, null, null, null) as {{ event }})
+                            then cast(row(w.last_heartbeat_at + rule.max_hours_silent * interval '1' hour, null, null) as {{ event }})
                     end
                 ),
                 deadline -> deadline is not null
@@ -543,13 +463,13 @@ carried_in as (
                     rule -> case
                         when w.status.location_low_since + rule.max_hours_below * interval '1' hour >= rule.valid_from
                             and (rule.valid_to is null or w.status.location_low_since + rule.max_hours_below * interval '1' hour < rule.valid_to)
-                            then cast(row(w.status.location_low_since + rule.max_hours_below * interval '1' hour, null, null, null) as {{ event }})
+                            then cast(row(w.status.location_low_since + rule.max_hours_below * interval '1' hour, null, null) as {{ event }})
                     end
                 ),
                 deadline -> deadline is not null
             )
         )
-    ) as e (at, heartbeat_at, heartbeat, average)
+    ) as e (at, heartbeat_at, heartbeat)
 
 ),
 
@@ -564,13 +484,9 @@ boundary_events as (
     -- no live row for -- new to the assertions table since its moment was
     -- judged, or back in coverage -- at their moment or this interval's
     -- opening, whichever is later.
-    select h.hotspot_pubkey, s.at, null as heartbeat_at, null as heartbeat, null as average
+    select h.hotspot_pubkey, r.valid_from as at, null as heartbeat_at, null as heartbeat
     from hotspots as h
-    cross join (
-        select valid_from as at from heartbeat_rules
-        union
-        select valid_from from floors
-    ) as s
+    cross join heartbeat_rules as r
 
     {%- if resuming %}
 
@@ -583,7 +499,6 @@ boundary_events as (
             {{ zone_opening }}
         ),
         null,
-        null,
         null
     from hotspots as h
     left join written as w
@@ -594,7 +509,7 @@ boundary_events as (
 
     union all
 
-    select hotspot_pubkey, greatest(first_asserted, {{ first_judged }}), null, null, null
+    select hotspot_pubkey, greatest(first_asserted, {{ first_judged }}), null, null
     from hotspots
     {%- endif %}
 
@@ -603,8 +518,6 @@ boundary_events as (
 events as (
 
     select * from heartbeat_events
-    union all
-    select * from average_events
     {%- if incremental %}
     union all
     select * from carried_in
@@ -617,22 +530,21 @@ events as (
 states as (
 
     -- The state after each event, carried forward: the latest heartbeat and
-    -- its verdict, the latest average. Within one moment, data sorts after
-    -- the moments that carry none, so the moment's last row holds it all.
+    -- its verdict. Within one moment, data sorts after the moments that carry
+    -- none, so the moment's last row holds it all.
     select
         hotspot_pubkey,
         at,
         max(heartbeat_at) over carried as last_heartbeat_at,
         last_value(heartbeat) ignore nulls over carried as last_heartbeat,
-        last_value(average) ignore nulls over carried as last_average,
         row_number() over (
             partition by hotspot_pubkey, at
-            order by heartbeat_at desc nulls last, average.at desc nulls last
+            order by heartbeat_at desc nulls last
         ) as event_rank
     from events
     window carried as (
         partition by hotspot_pubkey
-        order by at, heartbeat_at nulls first, average.at nulls first
+        order by at, heartbeat_at nulls first
         rows between unbounded preceding and current row
     )
 
@@ -646,15 +558,9 @@ judged as (
         s.hotspot_pubkey,
         s.at,
         s.last_heartbeat_at,
-        -- Only while it still counts: an average older than the window decides
-        -- nothing, and whether a run's input reached it depends on run timing.
-        case
-            when s.last_average.at > s.at - interval '{{ window_hours }}' hour then s.last_average.at
-        end as last_average_at,
         case
             when not s.last_heartbeat.passes then s.last_heartbeat.low_since
         end as location_low_since,
-        f.valid_from as speedtest_floor_from,
         filter(
             array[
                 case
@@ -666,25 +572,6 @@ judged as (
                     when not s.last_heartbeat.passes
                         and s.last_heartbeat.low_since <= s.at - r.max_hours_below * interval '1' hour
                         then 'location'
-                end,
-                case
-                    when f.valid_from is not null and (
-                        s.last_average is null
-                        or s.last_average.at <= s.at - interval '{{ window_hours }}' hour
-                        or s.last_average.sample_count < f.min_sample_count
-                    )
-                        then 'no_recent_speedtest'
-                end,
-                case
-                    when f.valid_from is not null
-                        and s.last_average.at > s.at - interval '{{ window_hours }}' hour
-                        and s.last_average.sample_count >= f.min_sample_count
-                        and (
-                            s.last_average.download_bps < f.min_download_bps
-                            or s.last_average.upload_bps < f.min_upload_bps
-                            or s.last_average.latency_ms > f.max_latency_ms
-                        )
-                        then 'below_floor'
                 end
             ],
             reason -> reason is not null
@@ -694,8 +581,6 @@ judged as (
         on g.ok
     inner join heartbeat_rules as r
         on s.at >= r.valid_from and (r.valid_to is null or s.at < r.valid_to)
-    left join floors as f
-        on s.at >= f.valid_from and (f.valid_to is null or s.at < f.valid_to)
     where
         s.event_rank = 1
         {%- if has_zone %}
@@ -726,9 +611,7 @@ select
     cardinality(s.reasons) = 0 as eligible,
     s.reasons,
     s.location_low_since,
-    s.last_heartbeat_at,
-    s.last_average_at,
-    s.speedtest_floor_from
+    s.last_heartbeat_at
 from sequenced as s
 {%- if incremental %}
 left join written as w
@@ -753,9 +636,7 @@ select
     false as eligible,
     cast(array['not_covered'] as array(varchar)) as reasons,
     cast(null as {{ ts }}) as location_low_since,
-    w.last_heartbeat_at,
-    cast(null as {{ ts }}) as last_average_at,
-    cast(null as {{ ts }}) as speedtest_floor_from
+    w.last_heartbeat_at
 from written as w
 left join assertions as a
     on w.hotspot_pubkey = a.hotspot_pubkey
