@@ -119,33 +119,27 @@ async fn submit_unique_connections() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn submit_verified_subscriber_mapping_event() -> anyhow::Result<()> {
+async fn subscriber_reports_are_rejected() -> anyhow::Result<()> {
     let (mut client, trigger) = common::setup_mobile().await?;
 
-    let subscriber_id = vec![0];
-    let total_reward_points = 100;
-
-    let res = client
-        .submit_verified_subscriber_mapping_event(subscriber_id.clone(), total_reward_points)
+    let location = client.submit_subscriber_location(vec![0]).await;
+    let mapping_event = client
+        .submit_verified_subscriber_mapping_event(vec![0], 100)
         .await;
+    let mapping_activity = client.submit_subscriber_mapping_activity(vec![0]).await;
 
-    assert!(res.is_ok());
-
-    let timestamp: String = res.unwrap().id;
-
-    match client.subscriber_mapping_recv().await {
-        Ok(report) => {
-            assert_eq!(timestamp, report.received_timestamp.to_string());
-
-            match report.report {
-                None => panic!("No report found"),
-                Some(event) => {
-                    assert_eq!(subscriber_id, event.subscriber_id);
-                    assert_eq!(total_reward_points, event.total_reward_points);
-                }
-            }
-        }
-        Err(e) => panic!("got error {e}"),
+    for (name, code) in [
+        ("subscriber_location", location.err().map(|s| s.code())),
+        (
+            "subscriber_verified_mapping_event",
+            mapping_event.err().map(|s| s.code()),
+        ),
+        (
+            "subscriber_mapping_activity",
+            mapping_activity.err().map(|s| s.code()),
+        ),
+    ] {
+        assert_eq!(code, Some(tonic::Code::Unimplemented), "{name}");
     }
 
     trigger.trigger();

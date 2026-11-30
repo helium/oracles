@@ -20,12 +20,11 @@ use helium_proto::services::poc_mobile::{
     RadioUsageStatsReqV1, RadioUsageStatsReqV2, RadioUsageStatsResV1, RadioUsageStatsResV2,
     ServiceProviderBoostedRewardsBannedRadioIngestReportV1,
     ServiceProviderBoostedRewardsBannedRadioReqV1, ServiceProviderBoostedRewardsBannedRadioRespV1,
-    SpeedtestIngestReportV1, SpeedtestReqV1, SpeedtestRespV1, SubscriberLocationIngestReportV1,
-    SubscriberLocationReqV1, SubscriberLocationRespV1, SubscriberMappingActivityIngestReportV1,
-    SubscriberMappingActivityReqV1, SubscriberMappingActivityResV1,
-    SubscriberVerifiedMappingEventIngestReportV1, SubscriberVerifiedMappingEventReqV1,
-    SubscriberVerifiedMappingEventResV1, UniqueConnectionsIngestReportV1,
-    WifiHeartbeatIngestReportV1, WifiHeartbeatReqV1, WifiHeartbeatRespV1,
+    SpeedtestIngestReportV1, SpeedtestReqV1, SpeedtestRespV1, SubscriberLocationReqV1,
+    SubscriberLocationRespV1, SubscriberMappingActivityReqV1, SubscriberMappingActivityResV1,
+    SubscriberVerifiedMappingEventReqV1, SubscriberVerifiedMappingEventResV1,
+    UniqueConnectionsIngestReportV1, WifiHeartbeatIngestReportV1, WifiHeartbeatReqV1,
+    WifiHeartbeatRespV1,
 };
 use helium_proto::services::{
     mobile_config::NetworkKeyRole,
@@ -42,23 +41,25 @@ use tonic::{
 pub type GrpcResult<T> = std::result::Result<Response<T>, Status>;
 pub type VerifyResult<T> = std::result::Result<T, Status>;
 
+/// Subscriber reports (location sharing, verified mapping events and mapping
+/// activity) are no longer accepted. They carried a per-subscriber identifier,
+/// nothing downstream consumes them any more, and ingest output is published.
+const SUBSCRIBER_REPORTS_DISABLED: &str = "subscriber reports are no longer accepted";
+
 pub struct GrpcServer<AV> {
     wifi_heartbeat_report_sink: FileSinkClient<WifiHeartbeatIngestReportV1>,
     speedtest_report_sink: FileSinkClient<SpeedtestIngestReportV1>,
     data_transfer_session_sink: FileSinkClient<DataTransferSessionIngestReportV1>,
-    subscriber_location_report_sink: FileSinkClient<SubscriberLocationIngestReportV1>,
     radio_threshold_report_sink: FileSinkClient<RadioThresholdIngestReportV1>,
     invalidated_radio_threshold_report_sink:
         FileSinkClient<InvalidatedRadioThresholdIngestReportV1>,
     coverage_object_report_sink: FileSinkClient<CoverageObjectIngestReportV1>,
     sp_boosted_rewards_ban_sink:
         FileSinkClient<ServiceProviderBoostedRewardsBannedRadioIngestReportV1>,
-    subscriber_mapping_event_sink: FileSinkClient<SubscriberVerifiedMappingEventIngestReportV1>,
     hex_usage_stats_event_sink: FileSinkClient<HexUsageStatsIngestReportV1>,
     radio_usage_stats_event_sink: FileSinkClient<RadioUsageStatsIngestReportV1>,
     radio_usage_stats_event_sink_v2: FileSinkClient<RadioUsageStatsIngestReportV2>,
     unique_connections_sink: FileSinkClient<UniqueConnectionsIngestReportV1>,
-    subscriber_mapping_activity_sink: FileSinkClient<SubscriberMappingActivityIngestReportV1>,
     ban_sink: FileSinkClient<BanIngestReportV1>,
     enabled_carriers_sink: FileSinkClient<EnabledCarriersInfoReportV1>,
     data_transfer_multiplier_ticket_sink:
@@ -84,7 +85,6 @@ fn make_span(_request: &http::request::Request<tonic::body::Body>) -> tracing::S
     tracing::info_span!(
         custom_tracing::DEFAULT_SPAN,
         pub_key = tracing::field::Empty,
-        subscriber_id = tracing::field::Empty,
     )
 }
 
@@ -97,7 +97,6 @@ where
         wifi_heartbeat_report_sink: FileSinkClient<WifiHeartbeatIngestReportV1>,
         speedtest_report_sink: FileSinkClient<SpeedtestIngestReportV1>,
         data_transfer_session_sink: FileSinkClient<DataTransferSessionIngestReportV1>,
-        subscriber_location_report_sink: FileSinkClient<SubscriberLocationIngestReportV1>,
         radio_threshold_report_sink: FileSinkClient<RadioThresholdIngestReportV1>,
         invalidated_radio_threshold_report_sink: FileSinkClient<
             InvalidatedRadioThresholdIngestReportV1,
@@ -106,12 +105,10 @@ where
         sp_boosted_rewards_ban_sink: FileSinkClient<
             ServiceProviderBoostedRewardsBannedRadioIngestReportV1,
         >,
-        subscriber_mapping_event_sink: FileSinkClient<SubscriberVerifiedMappingEventIngestReportV1>,
         hex_usage_stats_event_sink: FileSinkClient<HexUsageStatsIngestReportV1>,
         radio_usage_stats_event_sink: FileSinkClient<RadioUsageStatsIngestReportV1>,
         radio_usage_stats_event_sink_v2: FileSinkClient<RadioUsageStatsIngestReportV2>,
         unique_connections_sink: FileSinkClient<UniqueConnectionsIngestReportV1>,
-        subscriber_mapping_activity_sink: FileSinkClient<SubscriberMappingActivityIngestReportV1>,
         ban_sink: FileSinkClient<BanIngestReportV1>,
         enabled_carriers_sink: FileSinkClient<EnabledCarriersInfoReportV1>,
         data_transfer_multiplier_ticket_sink: FileSinkClient<
@@ -127,17 +124,14 @@ where
             wifi_heartbeat_report_sink,
             speedtest_report_sink,
             data_transfer_session_sink,
-            subscriber_location_report_sink,
             radio_threshold_report_sink,
             invalidated_radio_threshold_report_sink,
             coverage_object_report_sink,
             sp_boosted_rewards_ban_sink,
-            subscriber_mapping_event_sink,
             hex_usage_stats_event_sink,
             radio_usage_stats_event_sink,
             radio_usage_stats_event_sink_v2,
             unique_connections_sink,
-            subscriber_mapping_activity_sink,
             ban_sink,
             enabled_carriers_sink,
             data_transfer_multiplier_ticket_sink,
@@ -366,41 +360,9 @@ where
 
     async fn submit_subscriber_location(
         &self,
-        request: Request<SubscriberLocationReqV1>,
+        _request: Request<SubscriberLocationReqV1>,
     ) -> GrpcResult<SubscriberLocationRespV1> {
-        let timestamp = Utc::now().timestamp_millis() as u64;
-        let event = request.into_inner();
-        let subscriber_id = event.subscriber_id.clone();
-        let timestamp_millis = event.timestamp;
-
-        custom_tracing::record(
-            "pub_key",
-            bs58::encode(&event.carrier_pub_key).into_string(),
-        );
-
-        custom_tracing::record("subscriber_id", bs58::encode(&subscriber_id).into_string());
-
-        let report = self
-            .verify_public_key(event.carrier_pub_key.as_ref())
-            .and_then(|public_key| self.verify_network(public_key))
-            .and_then(|public_key| self.verify_signature(public_key, event))
-            .map(|(_, event)| SubscriberLocationIngestReportV1 {
-                received_timestamp: timestamp,
-                report: Some(event),
-            })
-            .map_err(|status| {
-                tracing::debug!(
-                    timestamp = %timestamp_millis,
-                    status = %status
-                );
-                status
-            })?;
-
-        _ = self.subscriber_location_report_sink.write(report, []).await;
-
-        Ok(Response::new(SubscriberLocationRespV1 {
-            id: timestamp.to_string(),
-        }))
+        Err(Status::unimplemented(SUBSCRIBER_REPORTS_DISABLED))
     }
 
     async fn submit_coverage_object(
@@ -532,54 +494,16 @@ where
 
     async fn submit_subscriber_verified_mapping_event(
         &self,
-        request: Request<SubscriberVerifiedMappingEventReqV1>,
+        _request: Request<SubscriberVerifiedMappingEventReqV1>,
     ) -> GrpcResult<SubscriberVerifiedMappingEventResV1> {
-        let timestamp: u64 = Utc::now().timestamp_millis() as u64;
-        let event: SubscriberVerifiedMappingEventReqV1 = request.into_inner();
-
-        custom_tracing::record_b58("subscriber_id", &event.subscriber_id);
-        custom_tracing::record_b58("pub_key", &event.carrier_mapping_key);
-
-        let report = self
-            .verify_public_key(event.carrier_mapping_key.as_ref())
-            .and_then(|public_key| self.verify_network(public_key))
-            .and_then(|public_key| self.verify_signature(public_key, event))
-            .map(|(_, event)| SubscriberVerifiedMappingEventIngestReportV1 {
-                received_timestamp: timestamp,
-                report: Some(event),
-            })?;
-
-        _ = self.subscriber_mapping_event_sink.write(report, []).await;
-
-        let id = timestamp.to_string();
-        Ok(Response::new(SubscriberVerifiedMappingEventResV1 { id }))
+        Err(Status::unimplemented(SUBSCRIBER_REPORTS_DISABLED))
     }
 
     async fn submit_subscriber_mapping_activity(
         &self,
-        request: Request<SubscriberMappingActivityReqV1>,
+        _request: Request<SubscriberMappingActivityReqV1>,
     ) -> GrpcResult<SubscriberMappingActivityResV1> {
-        let timestamp = Utc::now().timestamp_millis() as u64;
-        let event = request.into_inner();
-
-        custom_tracing::record_b58("subscriber_id", &event.subscriber_id);
-        custom_tracing::record_b58("pub_key", &event.carrier_pub_key);
-
-        let report = self
-            .verify_public_key(&event.carrier_pub_key)
-            .and_then(|public_key| self.verify_network(public_key))
-            .and_then(|public_key| self.verify_signature(public_key, event))
-            .map(|(_, event)| SubscriberMappingActivityIngestReportV1 {
-                received_timestamp: timestamp,
-                report: Some(event),
-            })?;
-
-        _ = self
-            .subscriber_mapping_activity_sink
-            .write(report, [])
-            .await;
-
-        Ok(Response::new(SubscriberMappingActivityResV1 { timestamp }))
+        Err(Status::unimplemented(SUBSCRIBER_REPORTS_DISABLED))
     }
 
     async fn submit_hex_usage_stats_report(
@@ -824,16 +748,6 @@ pub async fn grpc_server(settings: &Settings) -> Result<()> {
         )
         .await?;
 
-    let (subscriber_location_report_sink, subscriber_location_report_sink_server) =
-        SubscriberLocationIngestReportV1::file_sink(
-            &settings.file_upload.root,
-            file_upload.clone(),
-            FileSinkCommitStrategy::Automatic,
-            FileSinkRollTime::Duration(settings.roll_time),
-            env!("CARGO_PKG_NAME"),
-        )
-        .await?;
-
     let (radio_threshold_report_sink, radio_threshold_report_sink_server) =
         RadioThresholdIngestReportV1::file_sink(
             &settings.file_upload.root,
@@ -866,16 +780,6 @@ pub async fn grpc_server(settings: &Settings) -> Result<()> {
 
     let (sp_boosted_rewards_ban_sink, sp_boosted_rewards_ban_sink_server) =
         ServiceProviderBoostedRewardsBannedRadioIngestReportV1::file_sink(
-            &settings.file_upload.root,
-            file_upload.clone(),
-            FileSinkCommitStrategy::Automatic,
-            FileSinkRollTime::Duration(settings.roll_time),
-            env!("CARGO_PKG_NAME"),
-        )
-        .await?;
-
-    let (subscriber_mapping_event_sink, subscriber_mapping_event_server) =
-        SubscriberVerifiedMappingEventIngestReportV1::file_sink(
             &settings.file_upload.root,
             file_upload.clone(),
             FileSinkCommitStrategy::Automatic,
@@ -952,16 +856,6 @@ pub async fn grpc_server(settings: &Settings) -> Result<()> {
         )
         .await?;
 
-    let (subscriber_mapping_activity_sink, subscriber_mapping_activity_server) =
-        SubscriberMappingActivityIngestReportV1::file_sink(
-            &settings.file_upload.root,
-            file_upload.clone(),
-            FileSinkCommitStrategy::Automatic,
-            FileSinkRollTime::Duration(settings.roll_time),
-            env!("CARGO_PKG_NAME"),
-        )
-        .await?;
-
     let Some(api_token) = settings
         .token
         .as_ref()
@@ -974,17 +868,14 @@ pub async fn grpc_server(settings: &Settings) -> Result<()> {
         wifi_heartbeat_report_sink,
         speedtest_report_sink,
         data_transfer_session_sink,
-        subscriber_location_report_sink,
         radio_threshold_report_sink,
         invalidated_radio_threshold_report_sink,
         coverage_object_report_sink,
         sp_boosted_rewards_ban_sink,
-        subscriber_mapping_event_sink,
         hex_usage_stats_event_sink,
         radio_usage_stats_event_sink,
         radio_usage_stats_event_sink_v2,
         unique_connections_sink,
-        subscriber_mapping_activity_sink,
         ban_sink,
         enabled_carriers_sink,
         data_transfer_multiplier_ticket_sink,
@@ -1006,17 +897,14 @@ pub async fn grpc_server(settings: &Settings) -> Result<()> {
         .add_task(wifi_heartbeat_report_sink_server)
         .add_task(speedtest_report_sink_server)
         .add_task(data_transfer_session_sink_server)
-        .add_task(subscriber_location_report_sink_server)
         .add_task(radio_threshold_report_sink_server)
         .add_task(invalidated_radio_threshold_report_sink_server)
         .add_task(coverage_object_report_sink_server)
         .add_task(sp_boosted_rewards_ban_sink_server)
-        .add_task(subscriber_mapping_event_server)
         .add_task(hex_usage_stats_event_server)
         .add_task(radio_usage_stats_event_server)
         .add_task(radio_usage_stats_event_server_v2)
         .add_task(unique_connections_server)
-        .add_task(subscriber_mapping_activity_server)
         .add_task(ban_server)
         .add_task(enabled_carriers_server)
         .add_task(data_transfer_multiplier_ticket_server)
