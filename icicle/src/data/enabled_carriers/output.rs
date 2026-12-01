@@ -1,6 +1,6 @@
 //! The Iceberg table [`EnabledCarriers`] rows are written to.
 
-use super::{EnabledCarriers, Rejected, DEFAULT_NAMESPACE, DEFAULT_TABLE_NAME};
+use super::{EnabledCarriers, DEFAULT_NAMESPACE, DEFAULT_TABLE_NAME};
 use glacon_helium::{
     helium_iceberg::{
         self, iceberg::spec::PrimitiveType, FieldDefinition, PartitionDefinition,
@@ -33,7 +33,7 @@ impl Default for EnabledCarriersTable {
     }
 }
 
-impl GlaconOutput<EnabledCarriers, Rejected> for EnabledCarriersTable {
+impl GlaconOutput<EnabledCarriers> for EnabledCarriersTable {
     type Row = EnabledCarriers;
 
     /// The columns of the LIVE `mobile.hotspots.enabled_carriers_history`,
@@ -69,10 +69,10 @@ impl GlaconOutput<EnabledCarriers, Rejected> for EnabledCarriersTable {
             .build()
     }
 
-    /// One row per accepted report: this is a history table, one row per
-    /// report, and picking the latest per hotspot is the consumer's job.
-    /// Rejected reports write nothing (the default `to_error_rows`); glacon
-    /// counts them in `glacon_middleware_errors_total`.
+    /// One row per record: this is a history table, one row per report, and
+    /// picking the latest per hotspot is the consumer's job. What could not be
+    /// decoded never reaches here; glacon counts it in
+    /// `glacon_decode_failures_total`.
     fn to_rows(&self, record: &EnabledCarriers, rows: &mut Vec<EnabledCarriers>) {
         rows.push(record.clone());
     }

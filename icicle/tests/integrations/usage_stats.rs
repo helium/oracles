@@ -1,9 +1,9 @@
 //! The usage-stats route end to end: a file in the bucket, the real route
 //! over the deployed settings shape, rows read back from Trino.
 //!
-//! The decisions themselves are tested in the middleware's unit tests. This
-//! proves the wiring: the input reads the file, the middleware's rows reach
-//! the table and its rejections don't, and the values survive the trip through
+//! The decisions themselves are tested in the input's unit tests. This proves
+//! the wiring: the input reads the file, the rows it decodes reach the table
+//! and what it drops does not, and the values survive the trip through
 //! Arrow, Parquet and Iceberg -- including the two nested carrier breakdowns,
 //! which a unit test can only check before the write.
 
@@ -63,10 +63,10 @@ async fn a_file_of_reports_becomes_rows() -> anyhow::Result<()> {
     h.cleanup().await
 }
 
-/// A report-less envelope and an out-of-range timestamp are both rejected, and
-/// the rest of the file is still written.
+/// A report-less envelope and an out-of-range timestamp are both dropped at
+/// decode, and the rest of the file is still written.
 #[tokio::test]
-async fn rejected_reports_are_not_written_and_the_rest_is() -> anyhow::Result<()> {
+async fn undecodable_messages_are_dropped_and_the_rest_is_kept() -> anyhow::Result<()> {
     let h = Harness::new().await?;
     let at = common::minutes_ago(30);
 

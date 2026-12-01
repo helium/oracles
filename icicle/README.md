@@ -24,8 +24,8 @@ flowchart LR
 
 | Stage | What it does |
 |---|---|
-| Input | Polls one bucket for a file prefix and hands each protobuf message on as a record. Validation and conversion belong in the middleware. |
-| Middleware | Makes the route's decisions: for each record, either the record the output writes or why it was rejected. One result per record, in order. |
+| Input | Polls one bucket for a file prefix and decodes each protobuf message into a record, or drops it. A drop is counted in `glacon_decode_failures_total`. |
+| Middleware | Makes any decision that is not decoding: for each record, either the record the output writes or why it was rejected. One result per record, in order. A route with no such decision uses the library's `Passthrough`, as `usage_stats` and `enabled_carriers` do. |
 | Output | Turns records into rows of one Iceberg table, spools them to disk and commits them in batches. It creates the table on first start. |
 
 glacon handles polling, batching, the ledger of processed files, replay after
@@ -46,8 +46,10 @@ own section in the settings.
 Every section is optional: a process runs the routes its settings name, and
 refuses to start if they name none. `usage_stats` and `enabled_carriers` are
 ports of `glacon-rs` data types of the same shape, so their tables are the
-ones `glacon-rs` writes and their middlewares make exactly the decisions it
-made.
+ones `glacon-rs` writes and they make exactly the decisions it made. Both have
+a `Passthrough` middleware: turning one of their reports into a row is
+decoding work, so it all happens in the input, and a message that cannot be
+decoded is dropped there and counted in `glacon_decode_failures_total`.
 
 ### `mobile_hotspot_history`
 
@@ -155,20 +157,22 @@ mobile ingest service into one row of `hotspots.usage_stats` — in production
 `radio_usage_stats` data type, which is not deployed anywhere, so this table
 starts empty rather than being joined mid-flight.
 
-Every record that converts is written: `glacon-rs` implements neither
-`should_ingest` nor `dedup_column` for this type, so the middleware filters
-nothing and deduplicates nothing.
+Every record that decodes is written: `glacon-rs` implements neither
+`should_ingest` nor `dedup_column` for this type, so nothing is filtered or
+deduplicated and the middleware is `Passthrough`.
 
-#### What the middleware does
+#### What the input does
 
-`UsageStatsMiddleware` returns one result per report, in order.
+`UsageStatsInput::decode` turns one message into one row, or drops it. A
+dropped message is counted in `glacon_decode_failures_total`, which glacon
+logs with the file it came from; the input's own warn adds which message and
+why.
 
-1. **Validate.** A report is rejected if it carries no report
-   (`missing_report`), or if any of `received_timestamp_ms`,
-   `epoch_start_timestamp_ms`, `epoch_end_timestamp_ms` or `timestamp_ms` is
-   out of range (`invalid_timestamp`, naming the field). Every timestamp on
+1. **Drop what cannot be a row.** A message carrying no report, or any of
+   `received_timestamp_ms`, `epoch_start_timestamp_ms`,
+   `epoch_end_timestamp_ms` or `timestamp_ms` out of range. Every timestamp on
    this wire format is in **milliseconds**.
-2. **Convert.** `hotspot_pubkey` becomes its base58 string, and each
+2. **Convert the rest.** `hotspot_pubkey` becomes its base58 string, and each
    `carrier_id` becomes its name with the proto's `carrier_id_v2_` prefix
    stripped — `unknown` for a carrier this build does not know, so a newer
    proto never fails a file.
@@ -211,18 +215,21 @@ glacon's `create_table_if_not_exists` does not migrate an existing schema, so
 `glacon-rs`'s own source defaults it to `mobile` and its deployment overrides
 that, so writing `mobile` here would quietly create a second table.
 
-#### What the middleware does
+#### What the input does
 
-`EnabledCarriersMiddleware` returns one result per report, in order.
+`EnabledCarriersInput::decode` turns one message into one row, or drops it. A
+dropped message is counted in `glacon_decode_failures_total`, which glacon
+logs with the file it came from; the input's own warn adds which message and
+why. The middleware is `Passthrough`: nothing is filtered or deduplicated
+after decoding.
 
-1. **Validate.** A report is rejected if it carries no report
-   (`missing_report`), or if `received_timestamp_ms` or `timestamp_ms` is out
-   of range (`invalid_timestamp`, naming the field). Both are in
+1. **Drop what cannot be a row.** A message carrying no report, or with
+   `received_timestamp_ms` or `timestamp_ms` out of range. Both are in
    **milliseconds**.
-2. **Convert.** `hotspot_pubkey` and `signer` become their base58 strings,
-   each carrier id becomes its name (`unknown` when unrecognized), and an
-   empty `firmware_version` becomes NULL. An empty carrier list stays an empty
-   list: the column distinguishes it from an absent one.
+2. **Convert the rest.** `hotspot_pubkey` and `signer` become their base58
+   strings, each carrier id becomes its name (`unknown` when unrecognized),
+   and an empty `firmware_version` becomes NULL. An empty carrier list stays
+   an empty list: the column distinguishes it from an absent one.
 
 #### Table
 
@@ -290,12 +297,15 @@ icicle -c settings.toml server
 
 ## Tests
 
-Most of the logic is in each route's middleware, so most of the tests are
-too:
+Most of the logic is in whichever stage makes each route's decisions, so most
+of the tests are there too:
 
-- **Middleware unit tests.** These cover one test per `Rejected` reason, the
-  field conversions, the H3 center, and the one-result-per-record contract.
-  For `mobile_hotspot_history` they are in `middleware.rs`.
+- **Decision unit tests.** For `mobile_hotspot_history` they are in
+  `middleware.rs`: one test per `Rejected` reason, the field conversions, the
+  H3 center, and the one-result-per-record contract. For `usage_stats` and
+  `enabled_carriers`, whose decisions are all decoding, they are in
+  `input.rs`: one test per reason a message is dropped, plus the field
+  conversions.
 - **Other unit tests.** The settings validation, the shipped template, and
   the pinned route and input names.
 - **One end-to-end test per route.** A file goes in a bucket, the real route

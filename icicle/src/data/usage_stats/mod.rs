@@ -2,35 +2,31 @@
 //! mobile ingest bucket become rows of `hotspots.usage_stats`.
 //!
 //! ```text
-//! FileStoreInput ──RadioUsageStatsReport──▶ UsageStatsMiddleware ──UsageStats──▶ IcebergOutput
-//!  (input.rs)                                (middleware.rs)                      (output.rs)
+//! FileStoreInput ──UsageStats──▶ Passthrough ──UsageStats──▶ IcebergOutput
+//!  (input.rs)                                                 (output.rs)
 //! ```
 //!
-//! - [`input::UsageStatsInput`] makes no decisions: each message is handed on
-//!   untouched, with its file time and position.
-//! - [`middleware::UsageStatsMiddleware`] makes all of them: it rejects a
-//!   report it can't use and converts the rest field for field as `glacon-rs`
-//!   did for `hotspots.usage_stats`. There is no filtering and no dedup --
-//!   `glacon-rs`'s `RadioUsageStats` implements neither `should_ingest` nor
-//!   `dedup_column` -- so every report that converts is written.
-//! - [`output::UsageStatsTable`] writes one row per accepted report, keeping
-//!   the two carrier breakdowns as nested lists rather than exploding them.
+//! Unlike the chain route, this one has no middleware of its own. Turning a
+//! report into a row is decoding work and all of it lives in
+//! [`input::UsageStatsInput`]: a message that cannot be decoded -- no report,
+//! or a timestamp out of range -- is dropped there and counted in
+//! `glacon_decode_failures_total`. Nothing is dropped afterwards, because
+//! `glacon-rs`'s `RadioUsageStats` implements neither `should_ingest` nor
+//! `dedup_column`, so the middleware is the library's [`Passthrough`] and
+//! every record that decodes is written by [`output::UsageStatsTable`].
 //!
 //! Polling, batching, the ledger, replay and supervision all belong to glacon.
 
 pub mod input;
-pub mod middleware;
 pub mod output;
 pub mod settings;
 
 pub use input::UsageStatsInput;
-pub use middleware::{Rejected, UsageStatsMiddleware};
 pub use output::UsageStatsTable;
 pub use settings::Settings;
 
 use chrono::{DateTime, FixedOffset};
-use glacon_helium::{FileStoreInput, IcebergOutput, Result, Route};
-use helium_proto::services::poc_mobile::RadioUsageStatsIngestReportV2;
+use glacon_helium::{FileStoreInput, IcebergOutput, Passthrough, Result, Route};
 use serde::Serialize;
 
 /// Name of the route. Appears in every metric and names the ledger's
@@ -53,21 +49,11 @@ pub const INPUT: &str = "ingest";
 pub const DEFAULT_NAMESPACE: &str = "hotspots";
 pub const DEFAULT_TABLE_NAME: &str = "usage_stats";
 
-pub type UsageStatsRoute = Route<RadioUsageStatsReport, UsageStats, Rejected>;
+/// One record type end to end, since nothing between the input and the output
+/// transforms it.
+pub type UsageStatsRoute = Route<UsageStats>;
 
-// -------------------------------------------------------------- the records
-
-/// One message of a `radio_usage_stats_ingest_report_v2` file, as read: the
-/// report untouched, plus where it came from. What the input produces and the
-/// middleware consumes.
-#[derive(Clone, Debug, PartialEq)]
-pub struct RadioUsageStatsReport {
-    /// Epoch-**milliseconds** encoded in the source file's name.
-    pub file_ts: u64,
-    /// Position of this message within its file, starting at 0.
-    pub record_index: u64,
-    pub report: RadioUsageStatsIngestReportV2,
-}
+// --------------------------------------------------------------- the record
 
 /// Per-carrier breakdown of non-sampling (rewarded + unrewarded) usage.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -88,7 +74,7 @@ pub struct SamplingCarrierTransferInfo {
 }
 
 /// One radio's usage over one epoch: a row of `hotspots.usage_stats`. What the
-/// middleware produces and the output writes.
+/// input produces and the output writes.
 ///
 /// Serialized to Arrow by name, so field names are the table's columns. The
 /// field set is what `glacon-rs` wrote; do not add to it without migrating the
@@ -120,8 +106,7 @@ pub struct UsageStats {
 
 // ---------------------------------------------------------------- the route
 
-/// Builds the route: the ingest bucket -> [`UsageStatsMiddleware`] -> the
-/// table.
+/// Builds the route: the ingest bucket -> [`Passthrough`] -> the table.
 pub fn route(settings: &Settings) -> Result<UsageStatsRoute> {
     let mut builder = Route::builder(ROUTE, settings.route.clone());
 
@@ -133,7 +118,7 @@ pub fn route(settings: &Settings) -> Result<UsageStatsRoute> {
 
     builder
         .fresh_state(settings.fresh_state)
-        .middleware(UsageStatsMiddleware)
+        .middleware(Passthrough)
         .output(OUTPUT, IcebergOutput::new(table, settings.output.clone()))
         .build()
 }

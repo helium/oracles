@@ -1,6 +1,6 @@
 //! The Iceberg table [`UsageStats`] rows are written to.
 
-use super::{Rejected, UsageStats, DEFAULT_NAMESPACE, DEFAULT_TABLE_NAME};
+use super::{UsageStats, DEFAULT_NAMESPACE, DEFAULT_TABLE_NAME};
 use glacon_helium::{
     helium_iceberg::{
         self, FieldDefinition, FieldKind, PartitionDefinition, SortFieldDefinition, TableDefinition,
@@ -31,7 +31,7 @@ impl Default for UsageStatsTable {
     }
 }
 
-impl GlaconOutput<UsageStats, Rejected> for UsageStatsTable {
+impl GlaconOutput<UsageStats> for UsageStatsTable {
     type Row = UsageStats;
 
     /// The columns `glacon-rs` creates for `hotspots.usage_stats`, field for
@@ -86,11 +86,10 @@ impl GlaconOutput<UsageStats, Rejected> for UsageStatsTable {
             .build()
     }
 
-    /// One row per accepted report: the table keeps everything that converted,
-    /// with both carrier breakdowns left as nested lists rather than exploded
-    /// into rows of their own. Rejected reports write nothing (the default
-    /// `to_error_rows`); glacon counts them in
-    /// `glacon_middleware_errors_total`.
+    /// One row per record: the table keeps everything that decoded, with both
+    /// carrier breakdowns left as nested lists rather than exploded into rows
+    /// of their own. What could not be decoded never reaches here; glacon
+    /// counts it in `glacon_decode_failures_total`.
     fn to_rows(&self, record: &UsageStats, rows: &mut Vec<UsageStats>) {
         rows.push(record.clone());
     }

@@ -1,5 +1,7 @@
 //! The data types this service moves. One module per type: its records, its
-//! input, its middleware, its output and the route that wires them together.
+//! input, its output, a middleware where the route needs one, and the route
+//! that wires them together. A route whose only decisions are decoding ones
+//! makes them in its input and uses the library's `Passthrough`.
 //!
 //! A new type is a sibling module, a section on [`crate::Settings`] and a
 //! route added in `cli::server`.

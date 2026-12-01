@@ -90,10 +90,10 @@ async fn empty_and_unknown_values_are_written_as_the_table_expects() -> anyhow::
     h.cleanup().await
 }
 
-/// A report-less envelope and an out-of-range timestamp are both rejected, and
-/// the rest of the file is still written.
+/// A report-less envelope and an out-of-range timestamp are both dropped at
+/// decode, and the rest of the file is still written.
 #[tokio::test]
-async fn rejected_reports_are_not_written_and_the_rest_is() -> anyhow::Result<()> {
+async fn undecodable_messages_are_dropped_and_the_rest_is_kept() -> anyhow::Result<()> {
     let h = Harness::new().await?;
     let at = common::minutes_ago(30);
 

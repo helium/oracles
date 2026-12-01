@@ -2,18 +2,18 @@
 //! ingest bucket become rows of `hotspots.enabled_carriers_history`.
 //!
 //! ```text
-//! FileStoreInput ──EnabledCarriersReport──▶ EnabledCarriersMiddleware ──EnabledCarriers──▶ IcebergOutput
-//!  (input.rs)                                (middleware.rs)                                (output.rs)
+//! FileStoreInput ──EnabledCarriers──▶ Passthrough ──EnabledCarriers──▶ IcebergOutput
+//!  (input.rs)                                                           (output.rs)
 //! ```
 //!
-//! - [`input::EnabledCarriersInput`] makes no decisions: each message is
-//!   handed on untouched, with its file time and position.
-//! - [`middleware::EnabledCarriersMiddleware`] makes all of them: it rejects a
-//!   report it can't use and converts the rest field for field as `glacon-rs`
-//!   did for this table. There is no filtering and no dedup --
-//!   `glacon-rs`'s `EnabledCarriersInfo` implements neither `should_ingest`
-//!   nor `dedup_column` -- so every report that converts is written.
-//! - [`output::EnabledCarriersTable`] writes one row per accepted report.
+//! Unlike the chain route, this one has no middleware of its own. Turning a
+//! report into a row is decoding work and all of it lives in
+//! [`input::EnabledCarriersInput`]: a message that cannot be decoded -- no
+//! report, or a timestamp out of range -- is dropped there and counted in
+//! `glacon_decode_failures_total`. Nothing is dropped afterwards, because
+//! `glacon-rs`'s `EnabledCarriersInfo` implements neither `should_ingest` nor
+//! `dedup_column`, so the middleware is the library's [`Passthrough`] and
+//! every record that decodes is written by [`output::EnabledCarriersTable`].
 //!
 //! This table is LIVE: `glacon-rs-enabled-carriers-info` writes it today, and
 //! glacon's `create_table_if_not_exists` does not migrate an existing schema.
@@ -23,18 +23,15 @@
 //! Polling, batching, the ledger, replay and supervision all belong to glacon.
 
 pub mod input;
-pub mod middleware;
 pub mod output;
 pub mod settings;
 
 pub use input::EnabledCarriersInput;
-pub use middleware::{EnabledCarriersMiddleware, Rejected};
 pub use output::EnabledCarriersTable;
 pub use settings::Settings;
 
 use chrono::{DateTime, FixedOffset};
-use glacon_helium::{FileStoreInput, IcebergOutput, Result, Route};
-use helium_proto::services::poc_mobile::EnabledCarriersInfoReportV1;
+use glacon_helium::{FileStoreInput, IcebergOutput, Passthrough, Result, Route};
 use serde::Serialize;
 
 /// Name of the route. Appears in every metric and names the ledger's
@@ -56,24 +53,14 @@ pub const INPUT: &str = "ingest";
 pub const DEFAULT_NAMESPACE: &str = "hotspots";
 pub const DEFAULT_TABLE_NAME: &str = "enabled_carriers_history";
 
-pub type EnabledCarriersRoute = Route<EnabledCarriersReport, EnabledCarriers, Rejected>;
+/// One record type end to end, since nothing between the input and the output
+/// transforms it.
+pub type EnabledCarriersRoute = Route<EnabledCarriers>;
 
-// -------------------------------------------------------------- the records
-
-/// One message of an `enabled_carriers_report` file, as read: the report
-/// untouched, plus where it came from. What the input produces and the
-/// middleware consumes.
-#[derive(Clone, Debug, PartialEq)]
-pub struct EnabledCarriersReport {
-    /// Epoch-**milliseconds** encoded in the source file's name.
-    pub file_ts: u64,
-    /// Position of this message within its file, starting at 0.
-    pub record_index: u64,
-    pub report: EnabledCarriersInfoReportV1,
-}
+// --------------------------------------------------------------- the record
 
 /// One carrier-enablement report: a row of `hotspots.enabled_carriers_history`.
-/// What the middleware produces and the output writes.
+/// What the input produces and the output writes.
 ///
 /// Serialized to Arrow by name, so field names are the table's columns. The
 /// field set and its order are what `glacon-rs` wrote into the live table; do
@@ -103,8 +90,7 @@ pub struct EnabledCarriers {
 
 // ---------------------------------------------------------------- the route
 
-/// Builds the route: the ingest bucket -> [`EnabledCarriersMiddleware`] -> the
-/// table.
+/// Builds the route: the ingest bucket -> [`Passthrough`] -> the table.
 pub fn route(settings: &Settings) -> Result<EnabledCarriersRoute> {
     let mut builder = Route::builder(ROUTE, settings.route.clone());
 
@@ -119,7 +105,7 @@ pub fn route(settings: &Settings) -> Result<EnabledCarriersRoute> {
 
     builder
         .fresh_state(settings.fresh_state)
-        .middleware(EnabledCarriersMiddleware)
+        .middleware(Passthrough)
         .output(OUTPUT, IcebergOutput::new(table, settings.output.clone()))
         .build()
 }
