@@ -72,3 +72,119 @@ offset = "30m"
 [mobile_hotspot_history.inputs.chain.bucket]
 bucket = "CHANGE-ME"
 # region, endpoint, access_key_id, secret_access_key
+
+# ============================================================ usage_stats ==
+#
+# radio_usage_stats_ingest_report_v2 files from the mobile ingest bucket ->
+# hotspots.usage_stats. Per-radio usage over an epoch, with two nested
+# per-carrier breakdowns.
+#
+# Not deployed anywhere yet: no glacon-rs instance runs this data type, so the
+# table starts empty rather than being joined mid-flight.
+
+[usage_stats]
+fresh_state = "refuse"
+
+[usage_stats.route]
+# MUST be on the durable volume, and MUST NOT be shared with another route:
+# the ledger is per route, and two routes in one directory corrupt each
+# other's record of what has been delivered.
+state_dir = "/var/lib/icicle/usage_stats/state"
+# Must stay greater than the input's `offset` below: a done file that is
+# forgotten and then listed again is delivered again. Startup refuses the
+# inversion.
+processed_retention = "3 days"
+
+# The table written to. Both keys default to these values. Note the namespace:
+# `hotspots`, beside the catalog's other hotspot tables, not `mobile`.
+[usage_stats.table]
+namespace = "hotspots"
+name = "usage_stats"
+
+[usage_stats.output]
+# MUST also be on the durable volume, and also per route.
+spool_dir = "/var/lib/icicle/usage_stats/spool"
+max_batch_rows = 10000
+batch_timeout = "15 minutes"
+
+[usage_stats.output.catalog]
+catalog_uri = "http://polaris:8181/api/catalog"
+# The Iceberg catalog behind Trino's `mobile` catalog.
+catalog_name = "mobile"
+
+[usage_stats.output.catalog.auth]
+# credential = "..."
+# scope = "PRINCIPAL_ROLE:ALL"
+
+[usage_stats.output.catalog.s3]
+# region = "us-west-2"
+# endpoint = "..."
+
+# The mobile ingest bucket. This input NAME is the ledger's primary key:
+# renaming it replays the whole bucket. It is pinned in
+# src/data/usage_stats/mod.rs and tested.
+[usage_stats.inputs.ingest]
+# A permanent floor, not a seek: files at or before it are never read.
+start_after = "1970-01-01T00:00:00Z"
+poll_duration = "30s"
+offset = "30m"
+
+[usage_stats.inputs.ingest.bucket]
+bucket = "CHANGE-ME"
+# region, endpoint, access_key_id, secret_access_key
+
+# ======================================================= enabled_carriers ==
+#
+# enabled_carriers_report files from the mobile ingest bucket ->
+# hotspots.enabled_carriers_history. Which carriers each hotspot has enabled,
+# one row per report.
+#
+# This table is LIVE: glacon-rs-enabled-carriers-info writes it today. Pointing
+# this route at it is a cutover, not a first run -- seed the ledger rather than
+# starting from `start_after`, and keep fresh_state = "refuse".
+
+[enabled_carriers]
+fresh_state = "refuse"
+
+[enabled_carriers.route]
+# MUST be on the durable volume, and its own directory -- see usage_stats.
+state_dir = "/var/lib/icicle/enabled_carriers/state"
+processed_retention = "3 days"
+
+# The table written to. `hotspots`, NOT `mobile`: the live table is
+# mobile.hotspots.enabled_carriers_history -- catalog, then namespace, then
+# table. glacon-rs's own default namespace is overridden in its deployment.
+[enabled_carriers.table]
+namespace = "hotspots"
+name = "enabled_carriers_history"
+
+[enabled_carriers.output]
+spool_dir = "/var/lib/icicle/enabled_carriers/spool"
+max_batch_rows = 10000
+batch_timeout = "15 minutes"
+
+[enabled_carriers.output.catalog]
+catalog_uri = "http://polaris:8181/api/catalog"
+catalog_name = "mobile"
+
+[enabled_carriers.output.catalog.auth]
+# credential = "..."
+# scope = "PRINCIPAL_ROLE:ALL"
+
+[enabled_carriers.output.catalog.s3]
+# region = "us-west-2"
+# endpoint = "..."
+
+# The mobile ingest bucket, as for usage_stats. The NAME is the ledger's
+# primary key; it is pinned in src/data/enabled_carriers/mod.rs and tested.
+[enabled_carriers.inputs.ingest]
+# At cutover this must be the glacon-rs instance's own cursor minus the offset
+# window, never a value derived from the table: it is a permanent floor, and
+# anything named at or before it is invisible to this input forever.
+start_after = "1970-01-01T00:00:00Z"
+poll_duration = "30s"
+offset = "30m"
+
+[enabled_carriers.inputs.ingest.bucket]
+bucket = "CHANGE-ME"
+# region, endpoint, access_key_id, secret_access_key

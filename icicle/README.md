@@ -40,6 +40,14 @@ own section in the settings.
 | Route | Source files | Table |
 |---|---|---|
 | [`mobile_hotspot_history`](#mobile_hotspot_history) | `mobile_hotspot_change_report` | `chain.mobile_hotspot_history` |
+| [`usage_stats`](#usage_stats) | `radio_usage_stats_ingest_report_v2` | `hotspots.usage_stats` |
+| [`enabled_carriers`](#enabled_carriers) | `enabled_carriers_report` | `hotspots.enabled_carriers_history` |
+
+Every section is optional: a process runs the routes its settings name, and
+refuses to start if they name none. `usage_stats` and `enabled_carriers` are
+ports of `glacon-rs` data types of the same shape, so their tables are the
+ones `glacon-rs` writes and their middlewares make exactly the decisions it
+made.
 
 ### `mobile_hotspot_history`
 
@@ -139,6 +147,102 @@ named `chain`, and that name is the ledger's key, so don't rename it.
 `start_after = "1970-01-01T00:00:00Z"` makes the first run read the whole
 bucket.
 
+### `usage_stats`
+
+This route turns each `radio_usage_stats_ingest_report_v2` written by the
+mobile ingest service into one row of `hotspots.usage_stats` — in production
+`mobile.hotspots.usage_stats`. It is a port of `glacon-rs`'s
+`radio_usage_stats` data type, which is not deployed anywhere, so this table
+starts empty rather than being joined mid-flight.
+
+Every record that converts is written: `glacon-rs` implements neither
+`should_ingest` nor `dedup_column` for this type, so the middleware filters
+nothing and deduplicates nothing.
+
+#### What the middleware does
+
+`UsageStatsMiddleware` returns one result per report, in order.
+
+1. **Validate.** A report is rejected if it carries no report
+   (`missing_report`), or if any of `received_timestamp_ms`,
+   `epoch_start_timestamp_ms`, `epoch_end_timestamp_ms` or `timestamp_ms` is
+   out of range (`invalid_timestamp`, naming the field). Every timestamp on
+   this wire format is in **milliseconds**.
+2. **Convert.** `hotspot_pubkey` becomes its base58 string, and each
+   `carrier_id` becomes its name with the proto's `carrier_id_v2_` prefix
+   stripped — `unknown` for a carrier this build does not know, so a newer
+   proto never fails a file.
+
+#### Table
+
+One row per report, partitioned by `day(epoch_start_timestamp)` and sorted by
+`hotspot_pubkey`, then `epoch_start_timestamp`. A query that bounds only
+`file_ts` scans every partition.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `file_ts` | bigint | Time in the source file's name, in epoch milliseconds |
+| `record_index` | bigint | Position of the report within its file |
+| `received_timestamp` | timestamptz | When ingest received the report |
+| `hotspot_pubkey` | varchar | Hotspot key |
+| `epoch_start_timestamp` | timestamptz | Start of the usage epoch; the partition key |
+| `epoch_end_timestamp` | timestamptz | End of the usage epoch |
+| `timestamp` | timestamptz | Clock supplied by the reporting radio |
+| `user_count_total` | bigint | Users served over the epoch |
+| `rewarded_bytes_transferred_total` | bigint | |
+| `unrewarded_bytes_transferred_total` | bigint | |
+| `sampling_user_count_total` | bigint | Demand-sampling users |
+| `sampling_bytes_transferred_total` | bigint | Demand-sampling bytes, distinct from the two above |
+| `carrier_transfer_info` | array(row) | Per-carrier `carrier_id`, `user_count`, rewarded and unrewarded bytes |
+| `sampling_carrier_transfer_info` | array(row) | Per-carrier `carrier_id`, `user_count`, `bytes_transferred` |
+
+The two breakdowns stay nested lists; nothing explodes them into rows.
+
+### `enabled_carriers`
+
+This route turns each `enabled_carriers_report` written by the mobile ingest
+service into one row of `hotspots.enabled_carriers_history` — in production
+`mobile.hotspots.enabled_carriers_history`.
+
+**This table is live.** `glacon-rs-enabled-carriers-info` writes it today, and
+glacon's `create_table_if_not_exists` does not migrate an existing schema, so
+`output.rs` must keep matching the production DDL that
+`dbt/scripts/external_sources.sql` mirrors. Note the namespace: `hotspots`.
+`glacon-rs`'s own source defaults it to `mobile` and its deployment overrides
+that, so writing `mobile` here would quietly create a second table.
+
+#### What the middleware does
+
+`EnabledCarriersMiddleware` returns one result per report, in order.
+
+1. **Validate.** A report is rejected if it carries no report
+   (`missing_report`), or if `received_timestamp_ms` or `timestamp_ms` is out
+   of range (`invalid_timestamp`, naming the field). Both are in
+   **milliseconds**.
+2. **Convert.** `hotspot_pubkey` and `signer` become their base58 strings,
+   each carrier id becomes its name (`unknown` when unrecognized), and an
+   empty `firmware_version` becomes NULL. An empty carrier list stays an empty
+   list: the column distinguishes it from an absent one.
+
+#### Table
+
+A history table: one row per report, not one row per hotspot, so the current
+set of carriers is the latest row per `hotspot_pubkey` and picking it is the
+consumer's job. Partitioned by `day(received_timestamp)` and sorted by
+`hotspot_pubkey`, then `received_timestamp`.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `file_ts` | bigint | Time in the source file's name, in epoch milliseconds |
+| `record_index` | bigint | Position of the report within its file |
+| `received_timestamp` | timestamptz | When ingest received the report; the partition key |
+| `hotspot_pubkey` | varchar | Hotspot key |
+| `enabled_carriers` | array(varchar) | Carriers enabled for offload |
+| `sampling_enabled_carriers` | array(varchar) | Carriers in a demand-sampling window |
+| `firmware_version` | varchar | NULL when the report carried none |
+| `timestamp` | timestamptz | Clock supplied by the reporting device |
+| `signer` | varchar | Key that signed the report |
+
 ## Adding a data type
 
 1. Add a module `src/data/<route>/` with four pieces, using
@@ -171,10 +275,14 @@ icicle -c settings.toml server
   also come from the environment: uppercase, prefixed with `ICICLE`, with
   `__` between levels. For example,
   `ICICLE__MOBILE_HOTSPOT_HISTORY__INPUTS__CHAIN__BUCKET__BUCKET=...`.
-- **Required section.** The `mobile_hotspot_history` section is required:
-  the server refuses to start without it.
+- **Which routes run.** Every route's section is optional, and a process runs
+  the ones its settings name. A configuration naming none is refused with
+  `no data types configured` rather than left to idle.
 - **Durable volumes.** Each route's `route.state_dir` (the ledger) and
-  `output.spool_dir` (rows not yet committed) must be on a durable volume.
+  `output.spool_dir` (rows not yet committed) must be on a durable volume,
+  and each route needs its **own** pair: the ledger is per route, and two
+  routes sharing a directory corrupt each other's record of what was
+  delivered.
   If a route's ledger is lost while its table holds data, startup refuses,
   unless that route sets `fresh_state = "proceed"`.
 - **Metrics.** They are served on `metrics.endpoint` (default `0.0.0.0:19000`)

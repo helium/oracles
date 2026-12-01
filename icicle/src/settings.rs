@@ -3,9 +3,14 @@
 //!
 //! Only what is true of the whole process lives here. Everything about a data
 //! type -- its bucket, its ledger, its table -- lives with that data type, in
-//! `data::<type>::Settings`, and appears here as one section.
+//! `data::<type>::Settings`, and appears here as one optional section.
+//!
+//! Every route is optional and independent: omit a section and that route is
+//! left out of this process, so one deployment can run all three and another
+//! just one. A configuration naming no route at all is refused rather than
+//! left to idle.
 
-use crate::data::mobile_hotspot_history;
+use crate::data::{enabled_carriers, mobile_hotspot_history, usage_stats};
 use config::{Config, Environment, File};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -22,8 +27,20 @@ pub struct Settings {
     #[serde(default)]
     pub metrics: crate::metrics::Settings,
 
-    /// The mobile hotspot history route.
-    pub mobile_hotspot_history: mobile_hotspot_history::Settings,
+    /// The mobile hotspot history route. Omit the section to leave it out of
+    /// this process.
+    #[serde(default)]
+    pub mobile_hotspot_history: Option<mobile_hotspot_history::Settings>,
+
+    /// The usage-stats route. Omit the section to leave it out of this
+    /// process.
+    #[serde(default)]
+    pub usage_stats: Option<usage_stats::Settings>,
+
+    /// The enabled-carriers route. Omit the section to leave it out of this
+    /// process.
+    #[serde(default)]
+    pub enabled_carriers: Option<enabled_carriers::Settings>,
 }
 
 fn default_log() -> String {
@@ -48,8 +65,38 @@ impl Settings {
         Ok(settings)
     }
 
+    /// Names of the routes this process is configured to run, in the order
+    /// `cli::server` adds them.
+    pub fn configured(&self) -> Vec<&'static str> {
+        let mut names = Vec::new();
+        if self.mobile_hotspot_history.is_some() {
+            names.push(mobile_hotspot_history::ROUTE);
+        }
+        if self.usage_stats.is_some() {
+            names.push(usage_stats::ROUTE);
+        }
+        if self.enabled_carriers.is_some() {
+            names.push(enabled_carriers::ROUTE);
+        }
+        names
+    }
+
     fn validate(&self) -> anyhow::Result<()> {
-        self.mobile_hotspot_history.validate()
+        if let Some(history) = &self.mobile_hotspot_history {
+            history.validate()?;
+        }
+        if let Some(usage_stats) = &self.usage_stats {
+            usage_stats.validate()?;
+        }
+        if let Some(enabled_carriers) = &self.enabled_carriers {
+            enabled_carriers.validate()?;
+        }
+
+        if self.configured().is_empty() {
+            anyhow::bail!("no data types configured: nothing to run");
+        }
+
+        Ok(())
     }
 }
 
@@ -85,14 +132,131 @@ start_after = "1970-01-01T00:00:00Z"
 bucket = "ingest-chain"
 "#;
 
+    const USAGE_STATS: &str = r#"
+[usage_stats.route]
+state_dir = "/var/lib/icicle/usage_stats/state"
+
+[usage_stats.output]
+spool_dir = "/var/lib/icicle/usage_stats/spool"
+
+[usage_stats.output.catalog]
+catalog_uri = "http://polaris:8181/api/catalog"
+catalog_name = "mobile"
+
+[usage_stats.inputs.ingest]
+start_after = "1970-01-01T00:00:00Z"
+[usage_stats.inputs.ingest.bucket]
+bucket = "ingest-mobile"
+"#;
+
+    const ENABLED_CARRIERS: &str = r#"
+[enabled_carriers.route]
+state_dir = "/var/lib/icicle/enabled_carriers/state"
+
+[enabled_carriers.output]
+spool_dir = "/var/lib/icicle/enabled_carriers/spool"
+
+[enabled_carriers.output.catalog]
+catalog_uri = "http://polaris:8181/api/catalog"
+catalog_name = "mobile"
+
+[enabled_carriers.inputs.ingest]
+start_after = "1970-01-01T00:00:00Z"
+[enabled_carriers.inputs.ingest.bucket]
+bucket = "ingest-mobile"
+"#;
+
+    /// A process with no route configured has nothing to do, and should say so
+    /// rather than idle.
     #[test]
     fn a_process_with_no_route_section_is_refused() {
         let f = write_settings("log = \"icicle=debug\"\n");
         let err = Settings::new(Some(f.path())).expect_err("must be refused");
         assert!(
-            err.to_string().contains("mobile_hotspot_history"),
+            err.to_string().contains("no data types configured"),
             "unexpected error: {err}"
         );
+    }
+
+    /// The chain deployment's existing configuration names one section and
+    /// must keep working untouched now that all three are optional.
+    #[test]
+    fn the_existing_chain_configuration_still_loads_alone() {
+        let f = write_settings(HISTORY);
+        let settings = Settings::new(Some(f.path())).expect("valid settings");
+
+        assert_eq!(settings.configured(), [mobile_hotspot_history::ROUTE]);
+        assert!(settings.usage_stats.is_none());
+        assert!(settings.enabled_carriers.is_none());
+    }
+
+    /// All three in one file, each with its own everything: the shape one pod
+    /// runs.
+    #[test]
+    fn all_three_routes_can_be_configured_at_once() {
+        let f = write_settings(&format!("{HISTORY}{USAGE_STATS}{ENABLED_CARRIERS}"));
+        let settings = Settings::new(Some(f.path())).expect("valid settings");
+
+        assert_eq!(
+            settings.configured(),
+            [
+                mobile_hotspot_history::ROUTE,
+                usage_stats::ROUTE,
+                enabled_carriers::ROUTE,
+            ]
+        );
+
+        // Each route keeps its own ledger and spool. Sharing either between
+        // routes corrupts the record of what was delivered.
+        let dirs = [
+            settings
+                .mobile_hotspot_history
+                .as_ref()
+                .expect("history")
+                .route
+                .state_dir
+                .clone(),
+            settings
+                .usage_stats
+                .as_ref()
+                .expect("usage_stats")
+                .route
+                .state_dir
+                .clone(),
+            settings
+                .enabled_carriers
+                .as_ref()
+                .expect("enabled_carriers")
+                .route
+                .state_dir
+                .clone(),
+        ];
+        let unique: std::collections::BTreeSet<_> = dirs.iter().collect();
+        assert_eq!(unique.len(), dirs.len(), "two routes share a state_dir");
+    }
+
+    /// The tables each route defaults to. `usage_stats` and
+    /// `enabled_carriers` both live in `hotspots`: production's
+    /// `mobile.hotspots.<table>` is catalog, then namespace, then table.
+    #[test]
+    fn each_route_defaults_to_the_table_glacon_rs_writes() {
+        let f = write_settings(&format!("{HISTORY}{USAGE_STATS}{ENABLED_CARRIERS}"));
+        let settings = Settings::new(Some(f.path())).expect("valid settings");
+
+        let history = settings.mobile_hotspot_history.as_ref().expect("history");
+        assert_eq!(history.table.namespace, "chain");
+        assert_eq!(history.table.name, "mobile_hotspot_history");
+
+        let usage_stats = settings.usage_stats.as_ref().expect("usage_stats");
+        assert_eq!(usage_stats.table.namespace, "hotspots");
+        assert_eq!(usage_stats.table.name, "usage_stats");
+
+        let enabled = settings
+            .enabled_carriers
+            .as_ref()
+            .expect("enabled_carriers");
+        assert_eq!(enabled.table.namespace, "hotspots");
+        assert_eq!(enabled.table.name, "enabled_carriers_history");
     }
 
     /// A done batch forgotten and then listed again is delivered again, so
@@ -110,6 +274,24 @@ bucket = "ingest-chain"
         let err = Settings::new(Some(f.path())).expect_err("must be refused");
         assert!(
             err.to_string().contains("processed_retention"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// Validation reaches every configured route, not just the first.
+    #[test]
+    fn a_later_routes_retention_inversion_is_also_refused() {
+        let body = format!(
+            "{HISTORY}{}",
+            ENABLED_CARRIERS.replace(
+                "[enabled_carriers.route]\nstate_dir = \"/var/lib/icicle/enabled_carriers/state\"\n",
+                "[enabled_carriers.route]\nstate_dir = \"/tmp/ec\"\nprocessed_retention = \"5m\"\n",
+            )
+        );
+        let f = write_settings(&body);
+        let err = Settings::new(Some(f.path())).expect_err("must be refused");
+        assert!(
+            err.to_string().contains("enabled_carriers input"),
             "unexpected error: {err}"
         );
     }
@@ -154,7 +336,7 @@ bucket = "ingest-chain"
         let f = write_settings(&body);
         let settings = Settings::new(Some(f.path())).expect("settings must load");
 
-        let history = &settings.mobile_hotspot_history;
+        let history = settings.mobile_hotspot_history.as_ref().expect("history");
         assert_eq!(
             history.output.catalog.auth.credential.as_deref(),
             Some("id:CATALOG-SECRET"),
@@ -189,8 +371,17 @@ bucket = "ingest-chain"
     fn the_shipped_settings_template_loads() {
         let template = concat!(env!("CARGO_MANIFEST_DIR"), "/pkg/settings-template.toml");
         let settings = Settings::new(Some(template)).expect("template must load");
-        let history = &settings.mobile_hotspot_history;
 
+        assert_eq!(
+            settings.configured(),
+            [
+                mobile_hotspot_history::ROUTE,
+                usage_stats::ROUTE,
+                enabled_carriers::ROUTE,
+            ]
+        );
+
+        let history = settings.mobile_hotspot_history.as_ref().expect("history");
         assert_eq!(
             history
                 .inputs
@@ -203,5 +394,43 @@ bucket = "ingest-chain"
         assert_eq!(history.table.namespace, "chain");
         assert_eq!(history.table.name, "mobile_hotspot_history");
         assert_eq!(history.fresh_state, glacon_helium::FreshState::Refuse);
+
+        for (name, inputs, fresh_state) in [
+            (
+                usage_stats::INPUT,
+                settings
+                    .usage_stats
+                    .as_ref()
+                    .expect("usage_stats")
+                    .inputs
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                settings
+                    .usage_stats
+                    .as_ref()
+                    .expect("usage_stats")
+                    .fresh_state,
+            ),
+            (
+                enabled_carriers::INPUT,
+                settings
+                    .enabled_carriers
+                    .as_ref()
+                    .expect("enabled_carriers")
+                    .inputs
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                settings
+                    .enabled_carriers
+                    .as_ref()
+                    .expect("enabled_carriers")
+                    .fresh_state,
+            ),
+        ] {
+            assert_eq!(inputs, [name]);
+            assert_eq!(fresh_state, glacon_helium::FreshState::Refuse);
+        }
     }
 }
