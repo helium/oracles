@@ -104,7 +104,9 @@ namespace = "hotspots"
 name = "usage_stats"
 
 [usage_stats.output]
-# MUST also be on the durable volume, and also per route.
+# MUST also be on the durable volume. Unlike state_dir it may be shared with
+# another route -- each output spools to <spool_dir>/<route>/<output> -- but a
+# directory per route keeps the volume readable.
 spool_dir = "/var/lib/icicle/usage_stats/spool"
 max_batch_rows = 10000
 batch_timeout = "15 minutes"

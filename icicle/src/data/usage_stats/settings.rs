@@ -28,8 +28,10 @@ pub struct Settings {
     pub table: TableSettings,
 
     /// The catalog, the spool directory and the commit batching. `spool_dir`
-    /// MUST also be on a durable volume, and is also per route: rows live
-    /// there between a durable write and the Iceberg commit.
+    /// MUST also be on a durable volume -- rows live there between a durable
+    /// write and the Iceberg commit -- but unlike `state_dir` it MAY be
+    /// shared with another route: each output spools to
+    /// `<spool_dir>/<route>/<output>`.
     pub output: IcebergOutputSettings,
 
     /// What to do when the ledger is empty but the table already holds rows.

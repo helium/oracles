@@ -294,10 +294,13 @@ icicle -c settings.toml server
   the ones its settings name. A configuration naming none is refused with
   `no data types configured` rather than left to idle.
 - **Durable volumes.** Each route's `route.state_dir` (the ledger) and
-  `output.spool_dir` (rows not yet committed) must be on a durable volume,
-  and each route needs its **own** pair: the ledger is per route, and two
-  routes sharing a directory corrupt each other's record of what was
-  delivered.
+  `output.spool_dir` (rows not yet committed) must be on a durable volume.
+  Each route needs its **own** `state_dir`, and startup refuses a
+  configuration where two share one: the ledger is a single `state.db` per
+  directory whose rows are keyed by input name, not by route, so two routes
+  sharing it resume from each other's files and silently skip their own.
+  `spool_dir` may be shared -- each output spools to
+  `<spool_dir>/<route>/<output>`.
   If a route's ledger is lost while its table holds data, startup refuses,
   unless that route sets `fresh_state = "proceed"`.
 - **Metrics.** They are served on `metrics.endpoint` (default `0.0.0.0:19000`)

@@ -13,7 +13,7 @@
 use crate::data::{enabled_carriers, mobile_hotspot_history, usage_stats};
 use config::{Config, Environment, File};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Settings {
@@ -81,6 +81,22 @@ impl Settings {
         names
     }
 
+    /// Each configured route's name and `state_dir`, in the order
+    /// `cli::server` adds them.
+    fn state_dirs(&self) -> Vec<(&'static str, &Path)> {
+        let mut dirs: Vec<(&'static str, &Path)> = Vec::new();
+        if let Some(s) = &self.mobile_hotspot_history {
+            dirs.push((mobile_hotspot_history::ROUTE, &s.route.state_dir));
+        }
+        if let Some(s) = &self.usage_stats {
+            dirs.push((usage_stats::ROUTE, &s.route.state_dir));
+        }
+        if let Some(s) = &self.enabled_carriers {
+            dirs.push((enabled_carriers::ROUTE, &s.route.state_dir));
+        }
+        dirs
+    }
+
     fn validate(&self) -> anyhow::Result<()> {
         if let Some(history) = &self.mobile_hotspot_history {
             history.validate()?;
@@ -94,6 +110,30 @@ impl Settings {
 
         if self.configured().is_empty() {
             anyhow::bail!("no data types configured: nothing to run");
+        }
+
+        // The ledger is `<state_dir>/state.db` with no route component in the
+        // path, and its rows are keyed by INPUT NAME, not by route. Both new
+        // routes name their input `ingest` and read the same bucket, so a
+        // shared `state_dir` makes `resume_point("ingest")` the maximum
+        // across both: each route then skips the files the other has already
+        // read, and nothing fails while it happens.
+        //
+        // `spool_dir` is deliberately not checked: each output spools to
+        // `<spool_dir>/<route>/<output>`, so sharing one is safe.
+        //
+        // Compared as written. These directories need not exist yet, so there
+        // is nothing to canonicalize against.
+        let mut seen: BTreeMap<&Path, &'static str> = BTreeMap::new();
+        for (route, dir) in self.state_dirs() {
+            if let Some(first) = seen.insert(dir, route) {
+                anyhow::bail!(
+                    "routes `{first}` and `{route}` both use state_dir {}: \
+                     the ledger is one SQLite file per directory, keyed by \
+                     input name, so sharing it loses files",
+                    dir.display()
+                );
+            }
         }
 
         Ok(())
@@ -206,33 +246,45 @@ bucket = "ingest-mobile"
             ]
         );
 
-        // Each route keeps its own ledger and spool. Sharing either between
-        // routes corrupts the record of what was delivered.
-        let dirs = [
-            settings
-                .mobile_hotspot_history
-                .as_ref()
-                .expect("history")
-                .route
-                .state_dir
-                .clone(),
-            settings
-                .usage_stats
-                .as_ref()
-                .expect("usage_stats")
-                .route
-                .state_dir
-                .clone(),
-            settings
-                .enabled_carriers
-                .as_ref()
-                .expect("enabled_carriers")
-                .route
-                .state_dir
-                .clone(),
-        ];
+        // Each route keeps its own ledger. `validate` enforces that -- see
+        // `two_routes_sharing_a_state_dir_are_refused` -- so here we only
+        // check the shipped fixture is the shape a deployment would copy.
+        let dirs: Vec<_> = settings.state_dirs().into_iter().map(|(_, d)| d).collect();
         let unique: std::collections::BTreeSet<_> = dirs.iter().collect();
         assert_eq!(unique.len(), dirs.len(), "two routes share a state_dir");
+    }
+
+    /// Two routes in one `state_dir` share one `state.db`, whose rows are
+    /// keyed by input name -- and both new routes name their input `ingest`.
+    /// Each would then resume from the other's files and silently skip its
+    /// own, so this has to fail at startup rather than at runtime.
+    #[test]
+    fn two_routes_sharing_a_state_dir_are_refused() {
+        let shared = USAGE_STATS.replace(
+            "/var/lib/icicle/usage_stats/state",
+            "/var/lib/icicle/mobile_hotspot_history/state",
+        );
+        let f = write_settings(&format!("{HISTORY}{shared}"));
+
+        let err = Settings::new(Some(f.path())).expect_err("must be refused");
+        let msg = err.to_string();
+        assert!(msg.contains("state_dir"), "unhelpful error: {msg}");
+        assert!(msg.contains(mobile_hotspot_history::ROUTE), "{msg}");
+        assert!(msg.contains(usage_stats::ROUTE), "{msg}");
+    }
+
+    /// Unlike the ledger, the spool IS safe to share: glacon spools each
+    /// output to `<spool_dir>/<route>/<output>`. Refusing it would reject a
+    /// configuration that works.
+    #[test]
+    fn two_routes_sharing_a_spool_dir_are_allowed() {
+        let shared = USAGE_STATS.replace(
+            "/var/lib/icicle/usage_stats/spool",
+            "/var/lib/icicle/mobile_hotspot_history/spool",
+        );
+        let f = write_settings(&format!("{HISTORY}{shared}"));
+
+        Settings::new(Some(f.path())).expect("a shared spool_dir is fine");
     }
 
     /// The tables each route defaults to. `usage_stats` and
