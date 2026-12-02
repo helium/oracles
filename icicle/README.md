@@ -154,8 +154,16 @@ bucket.
 This route turns each `radio_usage_stats_ingest_report_v2` written by the
 mobile ingest service into one row of `hotspots.usage_stats` — in production
 `mobile.hotspots.usage_stats`. It is a port of `glacon-rs`'s
-`radio_usage_stats` data type, which is not deployed anywhere, so this table
-starts empty rather than being joined mid-flight.
+`radio_usage_stats` data type.
+
+**This table is live.** The Railway service `glacon-usage-stats`
+(`mobile-oracles`, `mainnet`) runs that data type today with
+`GLACON_RS__SINK__NAMESPACE: "hotspots"` and
+`GLACON_RS__SINK__TABLE_NAME: "usage_stats"`, so pointing this route at it is a
+cutover from a running writer, exactly like `enabled_carriers` -- not a first
+run into an empty table. The table has snapshots, so a first start with an
+empty ledger hits `fresh_state`; see the cutover note in
+`pkg/settings-template.toml`.
 
 Every record that decodes is written: `glacon-rs` implements neither
 `should_ingest` nor `dedup_column` for this type, so nothing is filtered or

@@ -79,8 +79,10 @@ bucket = "CHANGE-ME"
 # hotspots.usage_stats. Per-radio usage over an epoch, with two nested
 # per-carrier breakdowns.
 #
-# Not deployed anywhere yet: no glacon-rs instance runs this data type, so the
-# table starts empty rather than being joined mid-flight.
+# This table is LIVE: the Railway service glacon-usage-stats (mobile-oracles,
+# mainnet) writes it today. Pointing this route at it is a cutover, not a first
+# run -- see the start_after note on the input below, and keep
+# fresh_state = "refuse".
 
 [usage_stats]
 fresh_state = "refuse"
@@ -124,8 +126,11 @@ catalog_name = "mobile"
 # renaming it replays the whole bucket. It is pinned in
 # src/data/usage_stats/mod.rs and tested.
 [usage_stats.inputs.ingest]
-# A permanent floor, not a seek: files at or before it are never read.
-start_after = "1970-01-01T00:00:00Z"
+# CHANGE-ME. A permanent floor, not a seek: files at or before it are never
+# read, and the epoch left here would replay the whole mobile ingest bucket
+# into a live table. At cutover set it to the glacon-usage-stats instance's own
+# cursor, EXACTLY -- see the enabled_carriers input below for why "exactly".
+start_after = "2026-01-01T00:00:00Z"
 poll_duration = "30s"
 offset = "30m"
 
@@ -178,10 +183,18 @@ catalog_name = "mobile"
 # The mobile ingest bucket, as for usage_stats. The NAME is the ledger's
 # primary key; it is pinned in src/data/enabled_carriers/mod.rs and tested.
 [enabled_carriers.inputs.ingest]
-# At cutover this must be the glacon-rs instance's own cursor minus the offset
-# window, never a value derived from the table: it is a permanent floor, and
+# CHANGE-ME. At cutover this must be the glacon-rs instance's own cursor,
+# EXACTLY, never a value derived from the table: it is a permanent floor, and
 # anything named at or before it is invisible to this input forever.
-start_after = "1970-01-01T00:00:00Z"
+#
+# Exactly, not minus the `offset` below. The offset applies to a RESUME, not to
+# the first poll: file_store's `lookup_after` subtracts it from the ledger's
+# latest timestamp, and on an empty ledger there is none, so `start_after` is
+# used verbatim. Listing is then strictly greater than it, so the file AT the
+# cursor -- the last one glacon-rs committed -- is already excluded. Backing
+# the floor off by the offset window would re-read files glacon-rs has written,
+# and neither route dedups.
+start_after = "2026-01-01T00:00:00Z"
 poll_duration = "30s"
 offset = "30m"
 
