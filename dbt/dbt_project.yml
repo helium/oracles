@@ -92,14 +92,6 @@ seeds:
   mobile_dbt:
     # Rules tables sit beside the eligibility models they drive.
     +schema: hotspots
-    offload_speedtest_floors:
-      +column_types:
-        applies_to: varchar
-        effective_from: date
-        min_download_mbps: bigint
-        min_upload_mbps: bigint
-        max_latency_ms: bigint
-        min_sample_count: bigint
     offload_heartbeat_rules:
       +column_types:
         effective_from: date

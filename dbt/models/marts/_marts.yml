@@ -210,13 +210,13 @@ models:
       Carrier offload eligibility over time: one row each time a hotspot's
       failing reasons change, or a location low run starts or ends (so the
       latest row always shows whether a low run is open). `reasons` lists
-      every rule failing at `changed_at` (`no_heartbeats`, `location`,
-      `no_recent_speedtest`, `below_floor`); empty means eligible. Rules come
-      from the seeds `offload_heartbeat_rules` and `offload_speedtest_floors`,
-      each row in effect from its date; a run fails rather than judge with
-      either one empty. Covers every asserted WIFI_INDOOR or WIFI_OUTDOOR
-      hotspot. One reasserted out of coverage gets a final row whose only
-      reason is `not_covered`, and is judged afresh if it comes back.
+      every rule failing at `changed_at` (`no_heartbeats`, `location`); empty
+      means eligible. Rules come from the seed `offload_heartbeat_rules`, each
+      row in effect from its date; a run fails rather than judge with it
+      empty. Speedtests are not a rule. Covers every asserted WIFI_INDOOR or
+      WIFI_OUTDOOR hotspot. One reasserted out of coverage gets a final row
+      whose only reason is `not_covered`, and is judged afresh if it comes
+      back.
 
       Append-only, so it can be streamed: each run judges the moments since the
       last run, up to where both inputs are complete, and appends only changes.
@@ -235,8 +235,7 @@ models:
         tests: [not_null]
       - name: changed_at
         description: >
-          When the status took effect: a heartbeat, a speedtest average, a
-          limit running out, a rule taking effect, the hotspot's first judged
+          When the status took effect: a heartbeat, a limit running out, a rule taking effect, the hotspot's first judged
           moment, or a coverage change. Partition key and watermark.
         tests: [not_null]
       - name: eligible
@@ -252,12 +251,6 @@ models:
           its limit, so a row can be eligible with a low run open.
       - name: last_heartbeat_at
         description: The latest valid heartbeat at `changed_at`.
-      - name: last_average_at
-        description: >
-          The latest speedtest average's report time at `changed_at`, while it
-          is within the 48-hour window; null once it is too old to count.
-      - name: speedtest_floor_from
-        description: The active floor in effect at `changed_at`, by its start; null before the first.
 
   - name: offload_eligibility
     description: >

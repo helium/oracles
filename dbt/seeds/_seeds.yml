@@ -19,42 +19,6 @@ version: 2
 # append-only, streamable record.
 
 seeds:
-  - name: offload_speedtest_floors
-    description: >
-      Speedtest requirements for carrier offload. `applies_to = 'active'` rows
-      are the floors an active hotspot must meet to keep offload, stepping up
-      on each `effective_from`; `'new'` rows are the bar a new hotspot must meet
-      to be submitted for approval. Speeds in Mbps (1 Mbps = 125,000 bytes per
-      second), latency in ms, floors inclusive. An average counts only with at
-      least `min_sample_count` speedtests behind it.
-
-      There are no `active` rows at present: speedtests are not part of
-      offload eligibility, so `offload_eligibility_history` lists no speedtest
-      reason. Adding a future-dated `active` row brings them back from that
-      date. Nothing reads the `new` row at present either; it is kept because
-      `offload_eligibility_history` fails a run when this table is empty.
-    tests:
-      - dbt_utils.unique_combination_of_columns:
-          arguments:
-            combination_of_columns: [applies_to, effective_from]
-    columns:
-      - name: applies_to
-        tests:
-          - not_null
-          - accepted_values:
-              arguments:
-                values: ['new', 'active']
-      - name: effective_from
-        tests: [not_null]
-      - name: min_download_mbps
-        tests: [not_null]
-      - name: min_upload_mbps
-        tests: [not_null]
-      - name: max_latency_ms
-        tests: [not_null]
-      - name: min_sample_count
-        tests: [not_null]
-
   - name: offload_heartbeat_rules
     description: >
       The location and heartbeat rules for carrier offload, both judged from
