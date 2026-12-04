@@ -277,7 +277,7 @@ impl IcebergTestHarness {
             s3: S3Config {
                 endpoint: Some(self.config.s3_local_url()),
                 access_key_id: Some(self.config.s3_access_key.to_owned()),
-                secret_access_key: Some(self.config.s3_access_key.to_owned()),
+                secret_access_key: Some(self.config.s3_secret_key.to_owned()),
                 region: Some(self.config.s3_region.to_owned()),
                 path_style_access: Some(true),
                 disable_config_load: Some(true),
@@ -767,7 +767,7 @@ pub mod env_defaults {
         env_str(S3_ACCESS_KEY_ENV, "admin")
     }
     pub fn s3_secret_key() -> String {
-        env_str(S3_SECRET_KEY_ENV, "admin")
+        env_str(S3_SECRET_KEY_ENV, "adminsecret")
     }
     pub fn s3_region() -> String {
         env_str(S3_REGION_ENV, "us-east-1")

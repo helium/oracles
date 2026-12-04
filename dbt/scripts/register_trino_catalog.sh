@@ -39,7 +39,7 @@ CREATE CATALOG IF NOT EXISTS "${CATALOG}" USING iceberg WITH (
     "s3.endpoint" = '${S3_ENDPOINT}',
     "s3.region" = '${S3_REGION:-us-east-1}',
     "s3.aws-access-key" = '${S3_ACCESS_KEY:-admin}',
-    "s3.aws-secret-key" = '${S3_SECRET_KEY:-admin}',
+    "s3.aws-secret-key" = '${S3_SECRET_KEY:-adminsecret}',
     "s3.path-style-access" = 'true'
 )
 SQL

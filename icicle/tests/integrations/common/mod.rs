@@ -23,7 +23,8 @@ use trino_rust_client::Trino;
 
 /// Region and credentials `AwsLocal` uses for its buckets.
 const S3_REGION: &str = "us-east-1";
-const S3_CREDENTIAL: &str = "admin";
+const S3_ACCESS_KEY: &str = "admin";
+const S3_SECRET_KEY: &str = "adminsecret";
 
 /// Polaris answers 500 when several catalogs are created at once.
 const CATALOG_ATTEMPTS: u32 = 5;
@@ -85,8 +86,8 @@ impl Harness {
                 settings: file_store::Settings {
                     region: Some(S3_REGION.to_string()),
                     endpoint: Some(self.bucket.endpoint().to_string()),
-                    access_key_id: Some(S3_CREDENTIAL.to_string()),
-                    secret_access_key: Some(S3_CREDENTIAL.to_string()),
+                    access_key_id: Some(S3_ACCESS_KEY.to_string()),
+                    secret_access_key: Some(S3_SECRET_KEY.to_string()),
                 },
             },
             start_after: DateTime::UNIX_EPOCH,
@@ -233,8 +234,8 @@ impl Harness {
                 settings: file_store::Settings {
                     region: Some(S3_REGION.to_string()),
                     endpoint: Some(self.bucket.endpoint().to_string()),
-                    access_key_id: Some(S3_CREDENTIAL.to_string()),
-                    secret_access_key: Some(S3_CREDENTIAL.to_string()),
+                    access_key_id: Some(S3_ACCESS_KEY.to_string()),
+                    secret_access_key: Some(S3_SECRET_KEY.to_string()),
                 },
             },
             start_after: DateTime::UNIX_EPOCH,
