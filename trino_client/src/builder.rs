@@ -1,6 +1,7 @@
 use crate::error::Result;
 use crate::settings::{AuthSettings, Settings};
 use crate::Client;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -13,6 +14,7 @@ pub struct ClientBuilder {
     secure: bool,
     insecure_skip_tls_verify: bool,
     auth: Option<AuthSettings>,
+    session_properties: BTreeMap<String, String>,
 }
 
 impl ClientBuilder {
@@ -26,6 +28,7 @@ impl ClientBuilder {
             secure: false,
             insecure_skip_tls_verify: false,
             auth: None,
+            session_properties: BTreeMap::new(),
         }
     }
 
@@ -72,6 +75,30 @@ impl ClientBuilder {
         self
     }
 
+    /// Send a Trino session property with every statement. `name` is spelled
+    /// as in `SET SESSION`: `<catalog>.<name>` or a bare system property name.
+    /// Setting the same name again replaces its value. See
+    /// [`Settings::session_properties`].
+    pub fn session_property(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.session_properties.insert(name.into(), value.into());
+        self
+    }
+
+    /// Add several session properties at once; see
+    /// [`session_property`](Self::session_property).
+    pub fn session_properties<K, V>(mut self, properties: impl IntoIterator<Item = (K, V)>) -> Self
+    where
+        K: Into<String>,
+        V: Into<String>,
+    {
+        self.session_properties.extend(
+            properties
+                .into_iter()
+                .map(|(name, value)| (name.into(), value.into())),
+        );
+        self
+    }
+
     pub fn build(self) -> Result<Client> {
         let settings = Settings {
             host: self.host,
@@ -82,6 +109,7 @@ impl ClientBuilder {
             secure: self.secure,
             insecure_skip_tls_verify: self.insecure_skip_tls_verify,
             auth: self.auth,
+            session_properties: self.session_properties,
         };
         Client::from_settings(&settings)
     }

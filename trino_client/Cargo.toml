@@ -22,6 +22,7 @@ notify = { workspace = true, features = ["macos_fsevent"] }
 
 [dev-dependencies]
 anyhow = { workspace = true }
+config = { workspace = true }
 futures = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }

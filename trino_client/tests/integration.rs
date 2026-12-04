@@ -5,12 +5,18 @@ use trino_client::{
     Client, ClientBuilder, SqlQuery, SqlStatement, Statement, TrinoFromRow, TypedStatement,
 };
 
-fn client() -> Client {
+fn builder() -> ClientBuilder {
     let host = std::env::var("TRINO_HOST").unwrap_or_else(|_| "localhost".to_string());
+    let port = std::env::var("TRINO_PORT")
+        .ok()
+        .and_then(|port| port.parse().ok())
+        .unwrap_or(8080);
 
-    ClientBuilder::new(host, 8080, "admin")
-        .build()
-        .expect("build trino client")
+    ClientBuilder::new(host, port, "admin")
+}
+
+fn client() -> Client {
+    builder().build().expect("build trino client")
 }
 
 #[derive(Debug, Clone, TrinoFromRow, Deserialize, Serialize, PartialEq)]
@@ -374,5 +380,116 @@ async fn chunks_surfaces_a_query_error() -> anyhow::Result<()> {
     );
     futures::pin_mut!(stream);
     assert!(stream.next().await.expect("an item").is_err());
+    Ok(())
+}
+
+// --- session properties ---
+
+const ROW_GROUP_MAX_ROW_COUNT: &str = "parquet_writer_row_group_max_row_count";
+
+/// One row of `SHOW SESSION`, as Trino itself reports it.
+#[derive(Debug, Clone, TrinoFromRow, Deserialize, Serialize, PartialEq)]
+struct SessionRow {
+    name: String,
+    value: String,
+    default: String,
+    ty: String,
+    description: String,
+}
+
+/// The value `client`'s session has for property `name`, read back from Trino.
+async fn session_value(client: &Client, name: &str) -> anyhow::Result<SessionRow> {
+    let rows: Vec<SessionRow> = client
+        .get_all_raw(format!("SHOW SESSION LIKE '{name}'"))
+        .await?;
+    rows.into_iter()
+        .find(|row| row.name == name)
+        .ok_or_else(|| anyhow::anyhow!("trino has no session property {name}"))
+}
+
+/// Register a throwaway Iceberg catalog so a catalog session property has
+/// somewhere to live, run `body` against its name, then drop it. The metastore
+/// URI points nowhere: Trino registers the catalog and its session properties
+/// without connecting, and nothing here reads a table. Needs dynamic catalog
+/// management, which the compose and CI Trino both enable.
+async fn with_scratch_catalog<F, Fut>(body: F) -> anyhow::Result<()>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<()>>,
+{
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let catalog = format!("session_props_{}_{nanos}", std::process::id());
+    let admin = client();
+    admin
+        .execute_raw(format!(
+            r#"CREATE CATALOG "{catalog}" USING iceberg WITH (
+                "iceberg.catalog.type" = 'hive_metastore',
+                "hive.metastore.uri" = 'thrift://127.0.0.1:1'
+            )"#
+        ))
+        .await?;
+    let result = body(catalog.clone()).await;
+    admin
+        .execute_raw(format!(r#"DROP CATALOG "{catalog}""#))
+        .await?;
+    result
+}
+
+#[tokio::test]
+async fn session_properties_are_applied_by_trino() -> anyhow::Result<()> {
+    with_scratch_catalog(|catalog| async move {
+        let catalog_prop = format!("{catalog}.{ROW_GROUP_MAX_ROW_COUNT}");
+        let client = builder()
+            .session_property("query_max_run_time", "1h")
+            // A later value for the same name replaces the earlier one.
+            .session_properties([
+                ("query_max_run_time", "2h"),
+                (catalog_prop.as_str(), "100000"),
+            ])
+            .build()?;
+
+        assert_eq!(
+            session_value(&client, "query_max_run_time").await?.value,
+            "2h"
+        );
+        let row_groups = session_value(&client, &catalog_prop).await?;
+        assert_eq!(row_groups.value, "100000");
+        assert_ne!(row_groups.value, row_groups.default);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn without_session_properties_trino_reports_defaults() -> anyhow::Result<()> {
+    with_scratch_catalog(|catalog| async move {
+        let client = client();
+        for name in [
+            "query_max_run_time".to_owned(),
+            format!("{catalog}.{ROW_GROUP_MAX_ROW_COUNT}"),
+        ] {
+            let row = session_value(&client, &name).await?;
+            assert_eq!(row.value, row.default, "{name}");
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn unknown_session_property_is_rejected_by_trino() -> anyhow::Result<()> {
+    let client = builder()
+        .session_property("no_such_session_property", "1")
+        .build()?;
+    let err = client
+        .get_all_raw::<Num>("SELECT 1 AS n")
+        .await
+        .expect_err("trino should reject an unknown session property");
+    assert!(
+        err.to_string().contains("no_such_session_property"),
+        "unexpected error: {err}"
+    );
     Ok(())
 }
