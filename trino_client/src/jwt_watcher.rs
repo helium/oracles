@@ -116,6 +116,7 @@ mod tests {
             secure,
             insecure_skip_tls_verify: true,
             auth,
+            session_properties: Default::default(),
         }
     }
 

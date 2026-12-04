@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -21,6 +22,25 @@ pub struct Settings {
     /// Authentication credentials. None means anonymous.
     #[serde(default)]
     pub auth: Option<AuthSettings>,
+    /// Trino session properties sent as `X-Trino-Session` headers on every
+    /// statement this client runs, and kept across JWT-file refreshes.
+    ///
+    /// Names are spelled exactly as in `SET SESSION`: `<catalog>.<name>` for a
+    /// catalog property (e.g. `network.parquet_writer_row_group_max_row_count`)
+    /// and a bare name for a system property (e.g. `query_max_run_time`).
+    /// Values are the property's value as text, without SQL quoting. In TOML a
+    /// dotted name must be quoted so it stays a single key:
+    ///
+    /// ```toml
+    /// [trino.session_properties]
+    /// "network.parquet_writer_row_group_max_row_count" = "100000"
+    /// ```
+    ///
+    /// Unlike `SET SESSION`, these are fixed for the life of the client and
+    /// are never shared with clients built from other settings. Empty by
+    /// default, in which case no `X-Trino-Session` header is sent.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub session_properties: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -97,6 +117,7 @@ mod tests {
             secure: false,
             insecure_skip_tls_verify: false,
             auth,
+            session_properties: BTreeMap::new(),
         }
     }
 
@@ -229,6 +250,91 @@ mod tests {
         .unwrap();
         assert!(s.secure);
         assert!(!s.insecure_skip_tls_verify);
+    }
+
+    #[test]
+    fn session_properties_default_to_empty_and_are_not_serialized() {
+        let s: Settings = serde_json::from_value(json!({
+            "host": "trino.example.com",
+            "port": 8080,
+            "user": "alice",
+        }))
+        .unwrap();
+        assert!(s.session_properties.is_empty());
+        let out = serde_json::to_value(&s).unwrap();
+        assert!(out.get("session_properties").is_none());
+    }
+
+    #[test]
+    fn deserializes_session_properties_from_json() {
+        let s: Settings = serde_json::from_value(json!({
+            "host": "trino.example.com",
+            "port": 8080,
+            "user": "alice",
+            "session_properties": {
+                "network.parquet_writer_row_group_max_row_count": "100000",
+                "query_max_run_time": "2h",
+            },
+        }))
+        .unwrap();
+        assert_eq!(
+            s.session_properties,
+            BTreeMap::from([
+                (
+                    "network.parquet_writer_row_group_max_row_count".to_owned(),
+                    "100000".to_owned()
+                ),
+                ("query_max_run_time".to_owned(), "2h".to_owned()),
+            ])
+        );
+        let out = serde_json::to_value(&s).unwrap();
+        assert_eq!(
+            out["session_properties"]["network.parquet_writer_row_group_max_row_count"],
+            "100000"
+        );
+    }
+
+    fn from_toml(toml: &str) -> Settings {
+        config::Config::builder()
+            .add_source(config::File::from_str(toml, config::FileFormat::Toml))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap()
+    }
+
+    #[test]
+    fn deserializes_session_properties_from_toml() {
+        let without = from_toml(
+            r#"
+            host = "trino.example.com"
+            port = 8080
+            user = "alice"
+            "#,
+        );
+        assert!(without.session_properties.is_empty());
+
+        let with = from_toml(
+            r#"
+            host = "trino.example.com"
+            port = 8080
+            user = "alice"
+
+            [session_properties]
+            "network.parquet_writer_row_group_max_row_count" = "100000"
+            query_max_run_time = "2h"
+            "#,
+        );
+        assert_eq!(
+            with.session_properties,
+            BTreeMap::from([
+                (
+                    "network.parquet_writer_row_group_max_row_count".to_owned(),
+                    "100000".to_owned()
+                ),
+                ("query_max_run_time".to_owned(), "2h".to_owned()),
+            ])
+        );
     }
 
     #[test]

@@ -218,6 +218,24 @@ pub(crate) fn build_inner_client(
     if settings.insecure_skip_tls_verify {
         builder = builder.no_verify(true);
     }
+    if !settings.session_properties.is_empty() {
+        // Each becomes its own `X-Trino-Session: name=value` header. These live
+        // in this inner client's session only, and the JWT watcher rebuilds
+        // through this same function, so a refresh keeps them.
+        builder = builder.properties(
+            settings
+                .session_properties
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect(),
+        );
+    }
+    // The compose/CI Trino is plain HTTP; let this crate's unit tests exercise
+    // JWT auth against it. Never relaxed outside this crate's own tests.
+    #[cfg(test)]
+    {
+        builder = builder.auth_http_insecure(true);
+    }
     match &settings.auth {
         Some(AuthSettings::Basic { username, password }) => {
             builder = builder.auth(Auth::Basic(username.clone(), password.clone()));
@@ -235,4 +253,86 @@ pub(crate) fn build_inner_client(
 
     let inner = builder.build()?;
     Ok(Arc::new(inner))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    // Kept out of `tests` so the derive doesn't pick up this crate's own
+    // `Result` and `Error` from `use super::*`.
+    mod row {
+        use crate::TrinoFromRow;
+
+        /// One row of `SHOW SESSION`.
+        #[derive(Debug, TrinoFromRow, serde::Deserialize, serde::Serialize)]
+        pub struct SessionRow {
+            pub name: String,
+            pub value: String,
+            pub default: String,
+            pub ty: String,
+            pub description: String,
+        }
+    }
+    use row::SessionRow;
+
+    async fn query_max_run_time(client: &Client) -> String {
+        let rows: Vec<SessionRow> = client
+            .get_all_raw("SHOW SESSION LIKE 'query_max_run_time'")
+            .await
+            .expect("SHOW SESSION");
+        rows.into_iter()
+            .find(|row| row.name == "query_max_run_time")
+            .expect("query_max_run_time row")
+            .value
+    }
+
+    /// Runs against the compose/CI Trino like `tests/integration.rs` does, but
+    /// lives here because only this crate's own tests may send a JWT over plain
+    /// HTTP (see `build_inner_client`). That Trino has no authentication
+    /// configured, so it ignores the bearer token; what this checks is that the
+    /// client the watcher rebuilds still carries the session properties.
+    #[tokio::test]
+    async fn jwt_file_refresh_keeps_session_properties() {
+        let token_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(token_file.path(), "initial-token").unwrap();
+
+        let settings = Settings {
+            host: std::env::var("TRINO_HOST").unwrap_or_else(|_| "localhost".into()),
+            port: std::env::var("TRINO_PORT")
+                .ok()
+                .and_then(|port| port.parse().ok())
+                .unwrap_or(8080),
+            user: "admin".into(),
+            catalog: None,
+            schema: None,
+            secure: false,
+            insecure_skip_tls_verify: false,
+            auth: Some(AuthSettings::JwtFile {
+                path: PathBuf::from(token_file.path()),
+                refresh_interval: Duration::from_millis(50),
+            }),
+            session_properties: [("query_max_run_time".to_owned(), "2h".to_owned())].into(),
+        };
+        let client = Client::from_settings(&settings).unwrap();
+        assert_eq!(query_max_run_time(&client).await, "2h");
+
+        // Rewrite the token and wait for the watcher to swap the inner client.
+        let initial = client.inner();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        std::fs::write(token_file.path(), "refreshed-token").unwrap();
+        let mut swapped = false;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if !Arc::ptr_eq(&initial, &client.inner()) {
+                swapped = true;
+                break;
+            }
+        }
+        assert!(swapped, "watcher did not refresh the inner client");
+
+        assert_eq!(query_max_run_time(&client).await, "2h");
+    }
 }

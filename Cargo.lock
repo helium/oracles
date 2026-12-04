@@ -12414,6 +12414,7 @@ dependencies = [
  "anyhow",
  "async-stream",
  "chrono",
+ "config",
  "futures",
  "humantime-serde",
  "notify",

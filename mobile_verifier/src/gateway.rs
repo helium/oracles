@@ -473,6 +473,7 @@ mod tests {
                 username: "xxx".to_string(),
                 password: Some("xxx".to_string()),
             }),
+            session_properties: Default::default(),
         })?;
         let map = load_known_gateways(&trino_client, MOBILE_HOTSPOT_INVENTORY_TABLE).await?;
         // println!("map count: {}", map.len());
