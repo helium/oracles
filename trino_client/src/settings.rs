@@ -1,5 +1,7 @@
+use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -36,11 +38,137 @@ pub struct Settings {
     /// "network.parquet_writer_row_group_max_row_count" = "100000"
     /// ```
     ///
+    /// From the environment (`config`'s `Environment` with a `__` separator),
+    /// where a name can't hold a dot, each `__` becomes one level of nesting
+    /// and nested levels are joined back with `.`:
+    /// `<PREFIX>__TRINO__SESSION_PROPERTIES__NETWORK__PARQUET_WRITER_ROW_GROUP_MAX_ROW_COUNT=100000`.
+    /// See [`deserialize_session_properties`] for what is accepted.
+    ///
     /// Unlike `SET SESSION`, these are fixed for the life of the client and
     /// are never shared with clients built from other settings. Empty by
     /// default, in which case no `X-Trino-Session` header is sent.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "deserialize_session_properties"
+    )]
     pub session_properties: BTreeMap<String, String>,
+}
+
+/// Deserialize a session-property map, for
+/// [`Settings::session_properties`] and for other crates' settings that hold
+/// one: `#[serde(default, deserialize_with =
+/// "trino_client::settings::deserialize_session_properties")]`.
+///
+/// Accepts a map whose values are either scalars or maps of the same shape.
+/// A nested map's keys are joined to their parent's with `.`, so
+/// `{"network": {"parquet_writer_row_group_max_row_count": 100000}}` and
+/// `{"network.parquet_writer_row_group_max_row_count": "100000"}` both give
+/// `network.parquet_writer_row_group_max_row_count = "100000"`. The nested
+/// form is what `config` builds from environment variables, which can't hold
+/// a dot; the flat form is a quoted dotted key in TOML or JSON.
+///
+/// Numbers and bools become their text, since `config`'s `try_parsing` turns
+/// `"100000"` into a number. A float goes through Rust's formatting, so
+/// `"1.0"` read as a float arrives as `"1"`. Sequences and nulls are rejected,
+/// and so is a name given twice (once flat, once nested), since nothing says
+/// which should win.
+pub fn deserialize_session_properties<'de, D>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let tree = BTreeMap::<String, PropertyNode>::deserialize(deserializer)?;
+    let mut properties = BTreeMap::new();
+    flatten_properties(None, tree, &mut properties).map_err(de::Error::custom)?;
+    Ok(properties)
+}
+
+/// One value in a session-property map: a property's value, or a further
+/// level of its name.
+enum PropertyNode {
+    Value(String),
+    Nested(BTreeMap<String, PropertyNode>),
+}
+
+impl<'de> Deserialize<'de> for PropertyNode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct NodeVisitor;
+
+        impl<'de> Visitor<'de> for NodeVisitor {
+            type Value = PropertyNode;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str(
+                    "a session property value (a string, number or bool) \
+                     or a map of session properties nested under a name prefix",
+                )
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<PropertyNode, E> {
+                Ok(PropertyNode::Value(v.to_owned()))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> std::result::Result<PropertyNode, E> {
+                Ok(PropertyNode::Value(v))
+            }
+
+            fn visit_bool<E: de::Error>(self, v: bool) -> std::result::Result<PropertyNode, E> {
+                Ok(PropertyNode::Value(v.to_string()))
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<PropertyNode, E> {
+                Ok(PropertyNode::Value(v.to_string()))
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<PropertyNode, E> {
+                Ok(PropertyNode::Value(v.to_string()))
+            }
+
+            fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<PropertyNode, E> {
+                Ok(PropertyNode::Value(v.to_string()))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<PropertyNode, A::Error> {
+                let mut nested = BTreeMap::new();
+                while let Some((key, value)) = map.next_entry::<String, PropertyNode>()? {
+                    nested.insert(key, value);
+                }
+                Ok(PropertyNode::Nested(nested))
+            }
+        }
+
+        deserializer.deserialize_any(NodeVisitor)
+    }
+}
+
+fn flatten_properties(
+    prefix: Option<&str>,
+    tree: BTreeMap<String, PropertyNode>,
+    out: &mut BTreeMap<String, String>,
+) -> std::result::Result<(), String> {
+    for (key, node) in tree {
+        let name = match prefix {
+            Some(prefix) => format!("{prefix}.{key}"),
+            None => key,
+        };
+        match node {
+            PropertyNode::Value(value) => {
+                if out.insert(name.clone(), value).is_some() {
+                    return Err(format!(
+                        "session property `{name}` is given twice, once as a dotted name \
+                         and once nested; give it one way"
+                    ));
+                }
+            }
+            PropertyNode::Nested(nested) => flatten_properties(Some(&name), nested, out)?,
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -327,6 +455,129 @@ mod tests {
         );
         assert_eq!(
             with.session_properties,
+            BTreeMap::from([
+                (
+                    "network.parquet_writer_row_group_max_row_count".to_owned(),
+                    "100000".to_owned()
+                ),
+                ("query_max_run_time".to_owned(), "2h".to_owned()),
+            ])
+        );
+    }
+
+    #[test]
+    fn nested_session_properties_flatten_with_dots() {
+        let s: Settings = serde_json::from_value(json!({
+            "host": "trino.example.com",
+            "port": 8080,
+            "user": "alice",
+            "session_properties": {
+                "network": { "parquet_writer_row_group_max_row_count": 100000 },
+                "deep": { "er": { "name": "x" } },
+                "flat.dotted_name": "kept",
+                "task_min_writer_count": "1",
+            },
+        }))
+        .unwrap();
+        assert_eq!(
+            s.session_properties,
+            BTreeMap::from([
+                ("deep.er.name".to_owned(), "x".to_owned()),
+                ("flat.dotted_name".to_owned(), "kept".to_owned()),
+                (
+                    "network.parquet_writer_row_group_max_row_count".to_owned(),
+                    "100000".to_owned()
+                ),
+                ("task_min_writer_count".to_owned(), "1".to_owned()),
+            ])
+        );
+    }
+
+    #[test]
+    fn session_property_scalars_become_text() {
+        let s: Settings = serde_json::from_value(json!({
+            "host": "trino.example.com",
+            "port": 8080,
+            "user": "alice",
+            "session_properties": {
+                "count": 100000,
+                "negative": -3,
+                "ratio": 0.5,
+                "enabled": true,
+            },
+        }))
+        .unwrap();
+        assert_eq!(
+            s.session_properties,
+            BTreeMap::from([
+                ("count".to_owned(), "100000".to_owned()),
+                ("enabled".to_owned(), "true".to_owned()),
+                ("negative".to_owned(), "-3".to_owned()),
+                ("ratio".to_owned(), "0.5".to_owned()),
+            ])
+        );
+    }
+
+    #[test]
+    fn session_properties_reject_sequences_nulls_and_duplicates() {
+        for (props, expected) in [
+            (json!({ "a": [1, 2] }), "a session property value"),
+            (json!({ "a": null }), "a session property value"),
+            (json!({ "a": { "b": [] } }), "a session property value"),
+            (
+                json!({ "n.x": "1", "n": { "x": "2" } }),
+                "`n.x` is given twice",
+            ),
+        ] {
+            let err = serde_json::from_value::<Settings>(json!({
+                "host": "trino.example.com",
+                "port": 8080,
+                "user": "alice",
+                "session_properties": props,
+            }))
+            .expect_err("should be rejected")
+            .to_string();
+            assert!(err.contains(expected), "{props}: {err}");
+        }
+    }
+
+    #[test]
+    fn deserializes_session_properties_from_environment() {
+        let env = std::collections::HashMap::from([
+            (
+                "APP__TRINO__HOST".to_owned(),
+                "trino.example.com".to_owned(),
+            ),
+            ("APP__TRINO__PORT".to_owned(), "8080".to_owned()),
+            ("APP__TRINO__USER".to_owned(), "alice".to_owned()),
+            (
+                "APP__TRINO__SESSION_PROPERTIES__NETWORK__PARQUET_WRITER_ROW_GROUP_MAX_ROW_COUNT"
+                    .to_owned(),
+                "100000".to_owned(),
+            ),
+            (
+                "APP__TRINO__SESSION_PROPERTIES__QUERY_MAX_RUN_TIME".to_owned(),
+                "2h".to_owned(),
+            ),
+        ]);
+
+        #[derive(Deserialize)]
+        struct AppSettings {
+            trino: Settings,
+        }
+        let app: AppSettings = config::Config::builder()
+            .add_source(
+                config::Environment::with_prefix("APP")
+                    .separator("__")
+                    .try_parsing(true)
+                    .source(Some(env)),
+            )
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        assert_eq!(
+            app.trino.session_properties,
             BTreeMap::from([
                 (
                     "network.parquet_writer_row_group_max_row_count".to_owned(),

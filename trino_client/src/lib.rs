@@ -4,7 +4,7 @@ pub use trino_rust_client::Trino as TrinoFromRow;
 mod builder;
 mod error;
 mod jwt_watcher;
-mod settings;
+pub mod settings;
 mod statement;
 
 pub use builder::ClientBuilder;
