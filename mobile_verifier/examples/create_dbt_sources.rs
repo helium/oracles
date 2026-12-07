@@ -47,7 +47,7 @@ async fn main() -> anyhow::Result<()> {
         s3: S3Config {
             endpoint: Some(env_or("S3_ENDPOINT", "http://localhost:9000")),
             access_key_id: Some(env_or("S3_ACCESS_KEY", "admin")),
-            secret_access_key: Some(env_or("S3_SECRET_KEY", "admin")),
+            secret_access_key: Some(env_or("S3_SECRET_KEY", "adminsecret")),
             region: Some(env_or("S3_REGION", "us-east-1")),
             path_style_access: Some(true),
             disable_config_load: Some(true),

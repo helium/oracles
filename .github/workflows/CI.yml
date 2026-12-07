@@ -151,14 +151,14 @@ jobs:
         ports:
           - 5432:5432
       rustfs:
-        image: rustfs/rustfs:1.0.0-alpha.90
+        image: rustfs/rustfs:1.0.7
         ports:
           - 9000:9000
           - 4566:9000
         env:
           RUSTFS_CONSOLE_ENABLE: false
           RUSTFS_ACCESS_KEY: admin
-          RUSTFS_SECRET_KEY: admin
+          RUSTFS_SECRET_KEY: adminsecret
       polaris:
         image: apache/polaris:1.7.0
         env:
@@ -172,14 +172,14 @@ jobs:
           POLARIS_FEATURES__DROP_WITH_PURGE_ENABLED: "true"
           AWS_REGION: us-west-2
           AWS_ACCESS_KEY_ID: admin
-          AWS_SECRET_ACCESS_KEY: admin
+          AWS_SECRET_ACCESS_KEY: adminsecret
         ports:
           - 8181:8181
       trino:
         image: trinodb/trino:483
         env:
           AWS_ACCESS_KEY_ID: admin
-          AWS_SECRET_ACCESS_KEY: admin
+          AWS_SECRET_ACCESS_KEY: adminsecret
           CATALOG_MANAGEMENT: dynamic
     steps:
       - name: Checkout Repository
@@ -206,7 +206,9 @@ jobs:
         timeout-minutes: 1
         env:
           AWS_ACCESS_KEY_ID: admin
-          AWS_SECRET_ACCESS_KEY: admin
+          AWS_SECRET_ACCESS_KEY: adminsecret
+          # RustFS >= 1.0.5 rejects CreateBucket unless the location matches its region
+          AWS_REGION: us-east-1
         run: |
           until curl -sf http://rustfs:9000/health > /dev/null 2>&1; do
             echo "...waiting for Rustfs..."

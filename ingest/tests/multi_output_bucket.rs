@@ -44,7 +44,8 @@ async fn an_ingested_report_lands_in_every_configured_bucket() -> anyhow::Result
     // resolves to its own S3 client rather than sharing the primary's.
     let mirror_aws = AwsLocal::builder()
         .region("auto".to_string())
-        .credentials_same("admin")
+        .access_key_id("admin")
+        .secret_access_key("adminsecret")
         .build()
         .await;
     primary_aws.create_bucket().await?;
@@ -147,7 +148,7 @@ bucket = "{primary_bucket}"
 endpoint = "{primary_endpoint}"
 region = "us-east-1"
 access_key_id = "admin"
-secret_access_key = "admin"
+secret_access_key = "adminsecret"
 
 # The mirror carries its own endpoint, region and key pair and inherits nothing
 # from the primary -- what makes a different provider possible.
@@ -156,7 +157,7 @@ bucket = "{mirror_bucket}"
 endpoint = "{mirror_endpoint}"
 region = "auto"
 access_key_id = "admin"
-secret_access_key = "admin"
+secret_access_key = "adminsecret"
 "#,
             cache = cache.display(),
             primary_bucket = primary.bucket(),

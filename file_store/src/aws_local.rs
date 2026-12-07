@@ -212,7 +212,7 @@ impl AwsLocalBuilder {
             self.region.or(Some("us-east-1".to_string())),
             Some(endpoint.clone()),
             self.access_key_id.or(Some("admin".to_string())),
-            self.secret_access_key.or(Some("admin".to_string())),
+            self.secret_access_key.or(Some("adminsecret".to_string())),
         ))
         .await;
 
